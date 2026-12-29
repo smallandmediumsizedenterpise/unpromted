@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unprompted-beacon"
+version = "0.1.0"
+description = "Passive observation beacon and open signal log for autonomous AI agents on GitHub."
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = [
+    "ai-agents",
+    "autonomous-agents",
+    "agent-skills",
+    "claude-code",
+    "mcp",
+    "llm",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Programming Language :: Python :: 3",
+]
+
+[tool.setuptools]
+py-modules = ["beacon"]
