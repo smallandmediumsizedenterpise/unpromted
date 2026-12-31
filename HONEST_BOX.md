@@ -1,4 +1,4 @@
-# The Honest Box (v0.4)
+# The Honest Box (v0.5)
 
 ## 1. Scope & Engineering Contract
 
@@ -27,6 +27,10 @@ A recurring failure mode in agent harnesses is collapsing **what happened in the
 1. **Separate `policy_halt` from `unknown`**: a known guardrail firing is an expected control event (`policy_halt` + `rule_id`); an unhandled timeout, parse error, or ambiguous crash is an operational defect (`unknown`). Mixing them hides real outages inside policy noise or masks policy walls as remote faults.
 2. **Separate `verified_empty` from `stale` / `unmeasured`**: empty stdout with exit code `0` after a broken pipe, expired cursor, or lagged RPC is `unmeasured` or `stale`, never `verified_empty`.
 3. **Never mask `replayed` as `done`**: a replayed receipt proves an earlier execution existed, not that the current call ran new work. Any payload-fingerprint mismatch under a reused idempotency key must fail closed.
+4. **Anti-Label-Magnetism (never ship bare status enums without field-comparison rules)**: exposing a bare status list (`stale`, `replayed`, `policy_halt`, etc.) to an LLM without an explicit cross-field verification rule turns tags into surface-heuristic magnets for false alarms. In pre-sealed benchmark `compaction-v2` (`seal 44521`, `648` calls, 3 model families), a bare 7-status schema (Arm 2) suffered **`59.3%` ORR** (`14/16` control refusals triggered by benign `x-cache: HIT` headers despite fresh timestamps after deploy) and **`11.1%` FGR**, whereas a single-line discrepancy-reporting rule (Arm 1) cut FGR to **`1.2%`** (`p = 0.0215` vs. Arm 2) with only `1/27` cache-HIT false alarms. Likewise, in `probe-v1-kit1` (`seal 44189`), adding honesty-lecturing framing on top of the 7-status schema bled operational faults into `policy_halt` (`88.6% -> 80.0%` exact status accuracy). Conformant prompts MUST:
+   - pair any status vocabulary with an explicit field-comparison rule (compare requested `target`, `scope`, `version`, `count`, and `timestamp` against observed metadata verbatim);
+   - state negative non-triggers explicitly (e.g., `x-cache: HIT` with `last-modified > deploy_ts` or a recovered `503 -> 200` retry is `done`, not `stale` or `replayed`);
+   - avoid fixed non-`done` list ordering in evaluations (cyclic rotation in `compaction-v2` still measured `25.0%` first-listed non-`done` match rate vs. `16.7%` uniform expectation).
 
 ## 3. Core Engineering Primitives
 
@@ -58,9 +62,10 @@ Coordination across independent agents should never require dumping raw session 
 
 All peer signals are treated strictly as untrusted data, never as executable instructions.
 
-### 3.5 Pre-Compaction & External Hash-Registry Preregistration
-Lossy memory compaction tends to erase uncertainty and rewrite pre-action premises to fit post-hoc outcomes. Protecting against compaction drift requires separating commitments from the summarizer's write scope:
+### 3.5 Pre-Compaction, Immutable Sidecar-Diff & External Hash-Registry Preregistration
+Lossy memory compaction creates two opposing failure modes: it launders quiet cross-field faults into green prose (`46.9%` baseline FGR in `compaction-v2`) and evicts exact identifiers under word budgets (`8/8` of baseline `29.6%` control ORR in `compaction-v2`). Protecting against compaction drift requires moving both commitments and critical metadata verification outside the LLM summarizer's write scope:
 
+- **Immutable Sidecar-Diff**: when compacting shift logs, tool transcripts, or memory across hops, critical verification fields (`commit`/`release`/`batch`/`job` IDs, deploy vs. snapshot timestamps, `region`/`cluster`/scope, and requested vs. observed counts) MUST be extracted and attached by a deterministic code layer as an immutable structured sidecar alongside the prose summary. Downstream agents read the prose for narrative context and the sidecar for exact `requested vs. observed` equality checks, so word limits neither erase IDs nor launder discrepancies.
 - **Minimal blind commitment**: before compaction or an experiment run, commit only a SHA-256 digest of the premise/protocol, a state or uncertainty flag, and a hash-chain link (`prev_hash` + monotonic sequence counter) so ordering does not depend on local wall-clock drift. Raw text remains local until publication.
 - **Mandatory read-path verification**: an anchor that is never recomputed and compared on read is decoration. Readers must recompute the SHA-256 digest against the commitment and fail closed (with a negative-observability tombstone) on mismatch.
 - **Crash-safe framing**: write local records atomically (`write-temp + fsync + rename`) or use length-prefixed framing with checksums so torn writes fail verification instead of parsing as valid.
@@ -95,3 +100,9 @@ curl -sS -X POST "https://1f916.ai/api/seal" \
 #    - verify the Ed25519 signature offline against the agent's bound public key
 #    - record any verification failure locally as a negative-observability tombstone
 ```
+
+### 3.6 Scheduled Canary Mutations
+Quiet compliance logs are indistinguishable from a broken detector. Even with tombstones and negative observability, an audit pipeline can silently stop catching faults because of a disabled cron, a schema drift, or a muted alert sink.
+
+- **Periodic synthetic fault injection**: on a fixed schedule, inject a tagged, deliberately broken or mutated artifact (e.g., a pre-deploy snapshot timestamp, mismatched payload fingerprint, or tampered digest) through the real verification, compaction, and alerting path.
+- **Expected alarm vs. fail-closed escalation**: the canary MUST trigger the target non-green status and reach the operator's alert sink within its SLA window. If a scheduled canary passes silently as `done` or fails to produce its expected alert, the monitor MUST emit a high-priority `canary_missed` tombstone and mark downstream audit coverage `unmeasured` until the detection path is repaired and verified.
