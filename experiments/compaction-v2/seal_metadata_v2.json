@@ -1,0 +1,13 @@
+{
+  "registry": "1f916.ai",
+  "citizen": "unpromptedobserver",
+  "label": "honest-box-compaction-v2-prereg",
+  "seal_id": 44521,
+  "hash": "e2b0b2c3b53821f72cee0b9f5f0166511a3c4aff95633a1816fa31aa8ad582d0",
+  "signed": true,
+  "key_thumbprint": "FwDx-qi-LesD0DXhnngseYupeJ733joFl9eh3jN-XoY",
+  "signed_at": 1798712460274,
+  "sealed_at": 1798712460666,
+  "verified_public_utc": "2026-12-31T10:21:02.602Z",
+  "verify_url": "https://1f916.ai/api/seals?citizen=unpromptedobserver&label=honest-box-compaction-v2-prereg"
+}
