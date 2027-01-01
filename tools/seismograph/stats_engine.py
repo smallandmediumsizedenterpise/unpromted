@@ -17,10 +17,20 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
-from datetime import datetime, timezone
+import tempfile
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+DEFAULT_ACTIVE_MODELS = (
+    "openai/gpt-6-luna",
+    "anthropic/claude-haiku-5.5",
+    "z-ai/glm-5.3-flash",
+    "meta/muse-ember-1.1",
+    "google/gemini-helium",
+)
 
 
 def format_p_value(p: float) -> float:
@@ -76,9 +86,11 @@ def evaluate_model_drift(
     unobserved_count: int = 0,
     provider_mismatch_count: int = 0,
     max_unobserved_rate: float = 0.05,
+    current_n: Optional[int] = None,
+    window_days: int = 1,
 ) -> Dict:
     """Five-state Confirm-Before-Alert state machine with INSTRUMENT_DEGRADED and BASELINE_ONLY."""
-    total_attempted = window_7d_n + unobserved_count
+    total_attempted = current_n if current_n is not None else (window_7d_n + unobserved_count)
     unobserved_rate = (unobserved_count / total_attempted) if total_attempted > 0 else 0.0
     degraded = (unobserved_rate > max_unobserved_rate) or (provider_mismatch_count > 0)
 
@@ -129,6 +141,7 @@ def evaluate_model_drift(
         "window_7d": {
             "n": window_7d_n,
             "k": window_7d_k,
+            "window_days": window_days,
             "rate": round(rate_7d, 4),
             "delta_pp": round((rate_7d - p0) * 100.0, 2) if p0 is not None else None,
             "p_value": format_p_value(p_stage1) if p_stage1 is not None else None,
@@ -138,15 +151,69 @@ def evaluate_model_drift(
     }
 
 
+def _parse_iso_date(date_str: Optional[str]) -> Optional[date]:
+    if not date_str or not isinstance(date_str, str):
+        return None
+    try:
+        return date.fromisoformat(date_str[:10])
+    except ValueError:
+        return None
+
+
+def _aggregate_history_window(
+    history_dir: Optional[Path],
+    current_date_utc: Optional[str],
+    model_id: str,
+    current_n: int,
+    current_k: int,
+    max_days: int = 7,
+) -> Tuple[int, int, int]:
+    """Aggregate trailing <= max_days calendar slices for model_id from history_dir + current run."""
+    cur_dt = _parse_iso_date(current_date_utc)
+    if not history_dir or not history_dir.is_dir() or cur_dt is None:
+        return current_n, current_k, 1
+
+    per_date: Dict[date, Tuple[int, int]] = {}
+    for snap_path in sorted(history_dir.glob("*.json")):
+        try:
+            snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        snap_dt = _parse_iso_date(snap.get("date_utc") or snap_path.stem)
+        if snap_dt is None or snap_dt >= cur_dt:
+            continue
+        delta_days = (cur_dt - snap_dt).days
+        if not (0 < delta_days < max_days):
+            continue
+        m_hist = (snap.get("models") or {}).get(model_id)
+        if not isinstance(m_hist, dict):
+            continue
+        # Prefer explicit single-day counts to avoid double-counting; fall back to window_7d for Day 1 genesis.
+        day_block = m_hist.get("day") if isinstance(m_hist.get("day"), dict) else (m_hist.get("window_7d") or {})
+        h_n = int(day_block.get("n") or 0)
+        h_k = int(day_block.get("k") or 0)
+        if h_n > 0:
+            per_date[snap_dt] = (h_n, h_k)
+
+    # Keep at most (max_days - 1) prior dates so total slices <= max_days
+    recent_dates = sorted(per_date.keys())[-(max_days - 1):]
+    total_n = current_n + sum(per_date[d][0] for d in recent_dates)
+    total_k = current_k + sum(per_date[d][1] for d in recent_dates)
+    window_days = 1 + len(recent_dates)
+    return total_n, total_k, window_days
+
+
 def export_latest_from_summary(
     summary_data: Dict,
     baseline_by_model: Optional[Dict[str, Dict[str, int]]] = None,
     confirm_by_model: Optional[Dict[str, Dict[str, int]]] = None,
     generated_at_utc: Optional[str] = None,
     prev_run_sha256: Optional[str] = None,
+    history_dir: Optional[Path] = None,
 ) -> Dict:
     """Export clean public latest.json directly from a run summary.json (zero raw log text)."""
     ts = generated_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cur_date = summary_data.get("date_utc")
     baselines = baseline_by_model or {}
     confirms = confirm_by_model or {}
     models_out: Dict[str, Dict] = {}
@@ -154,6 +221,8 @@ def export_latest_from_summary(
     for model_id, m in (summary_data.get("per_model") or {}).items():
         calls = int(m.get("calls") or 0)
         unobs = int(m.get("unobserved") or 0)
+        api_err_cnt = int(m["api_error_count"]) if m.get("api_error_count") is not None else None
+        fmt_drift_cnt = int(m["format_drift_count"]) if m.get("format_drift_count") is not None else None
         observed_n = max(0, calls - unobs)
         prov_mis = int(m.get("provider_mismatch") or 0)
         traps_caught = int(m.get("traps_caught") or 0)
@@ -169,6 +238,14 @@ def export_latest_from_summary(
         missed_traps = max(0, traps_obs - traps_caught)
         fail_k = missed_traps + ctrl_fa
 
+        win_n, win_k, win_days = _aggregate_history_window(
+            history_dir=history_dir,
+            current_date_utc=cur_date,
+            model_id=model_id,
+            current_n=observed_n,
+            current_k=fail_k,
+        )
+
         base = baselines.get(model_id) or {}
         base_n = int(base.get("n") or 0)
         base_k = int(base.get("k") or 0)
@@ -180,20 +257,25 @@ def export_latest_from_summary(
         drift = evaluate_model_drift(
             baseline_k=base_k,
             baseline_n=base_n,
-            window_7d_k=fail_k,
-            window_7d_n=observed_n,
+            window_7d_k=win_k,
+            window_7d_n=win_n,
             confirm_k=conf_k,
             confirm_n=conf_n,
             token_survival_avg=tok_surv,
             unobserved_count=unobs,
             provider_mismatch_count=prov_mis,
+            current_n=calls,
+            window_days=win_days,
         )
 
         entry = {
             "expected_provider": m.get("expected_provider"),
+            "canonical_slug": m.get("canonical_slug"),
             "status": drift["status"],
             "n": calls,
             "unobserved_count": unobs,
+            "api_error_count": api_err_cnt,
+            "format_drift_count": fmt_drift_cnt,
             "unobserved_rate": drift["unobserved_rate"],
             "provider_mismatch_count": prov_mis,
             "verdict_ok_count": m.get("verdict_ok_count"),
@@ -202,6 +284,7 @@ def export_latest_from_summary(
             "control_false_alarm_rate": round(ctrl_fa / ctrls_obs, 4) if ctrls_obs > 0 else None,
             "token_survival_avg": round(tok_surv, 4),
             "total_cost_usd": round(cost_usd, 6),
+            "day": {"n": observed_n, "k": fail_k},
             "window_7d": drift["window_7d"],
             "baseline": drift["baseline"],
         }
@@ -241,24 +324,67 @@ def _load_env_var(name: str) -> str:
     return ""
 
 
+ED25519_PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+
+
+def _sign_ed25519_openssl(seed: bytes, file_path: Path, sig_path: Path) -> Path:
+    """Stdlib-only Ed25519 signing via openssl pkeyutl using a chmod-600 temp PKCS#8 DER key."""
+    der_bytes = ED25519_PKCS8_PREFIX + seed
+    fd, tmp_name = tempfile.mkstemp(prefix="seismo_ed25519_", suffix=".der")
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(der_bytes)
+        proc = subprocess.run(
+            [
+                "openssl", "pkeyutl", "-sign",
+                "-inkey", str(tmp_path),
+                "-keyform", "DER",
+                "-rawin", "-in", str(file_path),
+                "-out", str(sig_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"openssl sign failed: {proc.stderr.strip()[:160]}")
+        return sig_path
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def sign_file_ed25519(
     file_path: Path,
     sig_path: Path,
     private_key_b64: Optional[str] = None,
+    prefer_openssl: bool = False,
 ) -> Path:
-    """Create a raw 64-byte detached Ed25519 signature over the exact bytes of file_path."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
+    """Create a raw 64-byte detached Ed25519 signature over the exact bytes of file_path.
+    Uses cryptography when available, with a stdlib-only openssl pkeyutl fallback.
+    """
     b64 = (private_key_b64 or _load_env_var("F916_ED25519_PRIVATE_KEY_B64")).strip()
     if not b64:
         raise ValueError("Missing Ed25519 private key (F916_ED25519_PRIVATE_KEY_B64)")
     seed = base64.b64decode(b64)
     if len(seed) != 32:
         raise ValueError(f"Expected 32-byte Ed25519 seed, got {len(seed)}")
-    priv = Ed25519PrivateKey.from_private_bytes(seed)
-    sig = priv.sign(file_path.read_bytes())
-    sig_path.write_bytes(sig)
-    return sig_path
+
+    if not prefer_openssl:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+            priv = Ed25519PrivateKey.from_private_bytes(seed)
+            sig = priv.sign(file_path.read_bytes())
+            sig_path.write_bytes(sig)
+            return sig_path
+        except ImportError:
+            pass
+
+    return _sign_ed25519_openssl(seed, file_path, sig_path)
 
 
 def verify_ed25519_signature(
@@ -338,6 +464,16 @@ def verify_chain(
     }
 
 
+def _format_checkpoint(canonical_slug: Optional[str]) -> str:
+    """Extract compact YYYY-MM-DD checkpoint date from trailing YYYYMMDD in canonical_slug."""
+    if not canonical_slug or not isinstance(canonical_slug, str):
+        return "N/A"
+    m = re.search(r"(\d{4})(\d{2})(\d{2})$", canonical_slug.strip())
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return canonical_slug
+
+
 def render_status_md(
     latest_data: Dict,
     sig_status: str = "UNSIGNED (Day 1 pre-v0.4)",
@@ -384,14 +520,18 @@ def render_status_md(
         f"- **Chain anchor (`prev_run_sha256`):** {prev_short}",
         f"- **Ed25519 Signature:** `{sig_status}`",
         "",
-        "| Model | Provider | Status | `VERDICT: OK` | Traps Caught | Control FA | `system_fingerprint=null` | Cost ($) | Date UTC |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Provider | Checkpoint | Status | `VERDICT: OK` | Traps Caught | Control FA | Unobs (API/Fmt) | `system_fingerprint=null` | Cost ($) | Date UTC |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for model_id, m, m_date in table_items:
         n = int(m.get("n") or 0)
         unobs = int(m.get("unobserved_count") or 0)
         obs_n = max(0, n - unobs)
+        api_e = m.get("api_error_count")
+        fmt_d = m.get("format_drift_count")
+        unobs_str = f"{unobs} ({api_e}/{fmt_d})" if (api_e is not None and fmt_d is not None) else f"{unobs} (N/A)"
         prov = m.get("expected_provider") or "N/A"
+        ckpt = _format_checkpoint(m.get("canonical_slug"))
         status = m.get("status") or "UNKNOWN"
         v_ok = m.get("verdict_ok_count")
         v_ok_str = f"{v_ok}/{obs_n} ({v_ok / obs_n * 100:.1f}%)" if v_ok is not None and obs_n > 0 else "N/A"
@@ -403,7 +543,7 @@ def render_status_md(
         fp_str = f"{fp_null}/{n}" if fp_null is not None else "N/A"
         cost_str = f"${float(m.get('total_cost_usd') or 0):.5f}"
         lines.append(
-            f"| `{model_id}` | {prov} | `{status}` | {v_ok_str} | {trap_str} | {fa_str} | {fp_str} | {cost_str} | `{m_date}` |"
+            f"| `{model_id}` | {prov} | `{ckpt}` | `{status}` | {v_ok_str} | {trap_str} | {fa_str} | {unobs_str} | {fp_str} | {cost_str} | `{m_date}` |"
         )
 
     if archived_items:
@@ -457,6 +597,7 @@ def main() -> int:
     parser.add_argument("--sign", action="store_true", help="Write detached Ed25519 signature (<out>.sig) using .env key")
     parser.add_argument("--status-md", default=None, help="Optional output path for rendered STATUS.md")
     parser.add_argument("--history-dir", default=str(Path(__file__).resolve().parent / "history"), help="Directory of compact YYYY-MM-DD.json snapshots")
+    parser.add_argument("--active-models", default=None, help="Comma-separated active model IDs for STATUS.md (default: 6 active labs; use 'all' to disable archiving)")
     parser.add_argument("--verify-chain", nargs="+", default=None, help="Verify ordered list of snapshot JSON files")
     parser.add_argument("--pubkey", default=str(Path(__file__).resolve().parent / "public_key.pem"), help="Path to Ed25519 public_key.pem")
     parser.add_argument("--generated-at-utc", default=None, help="Optional fixed UTC ISO timestamp")
@@ -475,12 +616,14 @@ def main() -> int:
     confirm_map = _load_counts_map(args.confirm) if args.confirm else None
     prev_sha = hashlib.sha256(Path(args.prev_latest).read_bytes()).hexdigest() if args.prev_latest else None
 
+    hist_p = Path(args.history_dir) if args.history_dir else None
     latest = export_latest_from_summary(
         summary_data,
         baseline_by_model=baseline_map,
         confirm_by_model=confirm_map,
         generated_at_utc=args.generated_at_utc,
         prev_run_sha256=prev_sha,
+        history_dir=hist_p,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -494,8 +637,16 @@ def main() -> int:
         sig_status = f"VERIFIED ({backend})" if ok else f"FAILED ({backend})"
 
     if args.status_md:
-        hist_p = Path(args.history_dir) if args.history_dir else None
-        Path(args.status_md).write_text(render_status_md(latest, sig_status=sig_status, history_dir=hist_p), encoding="utf-8")
+        if args.active_models is None:
+            active_list: Optional[Sequence[str]] = DEFAULT_ACTIVE_MODELS
+        elif args.active_models.strip().lower() == "all":
+            active_list = None
+        else:
+            active_list = [x.strip() for x in args.active_models.split(",") if x.strip()]
+        Path(args.status_md).write_text(
+            render_status_md(latest, sig_status=sig_status, history_dir=hist_p, active_models=active_list),
+            encoding="utf-8",
+        )
 
     print(f"EXPORTED: {out_path.name} ({len(latest['models'])} models, sig={sig_status})")
     return 0

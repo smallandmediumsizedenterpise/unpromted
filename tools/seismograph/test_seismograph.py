@@ -19,8 +19,11 @@ from runner import (
     GOOGLE_MODELS,
     PINNED_MODELS,
     BudgetGuard,
+    _build_openrouter_headers,
     _build_openrouter_payload,
+    _call_openrouter_once,
     _load_openrouter_key,
+    _parse_openrouter_response,
     compute_call_cost,
     exceeds_single_call_price_guard,
 )
@@ -240,21 +243,21 @@ def run_all_tests() -> None:
         assert cli_latest["models"]["openai/gpt-6-luna"]["status"] == "DRIFT_CONFIRMED"
     passed += 1
 
-    # 11. v0.4: 6-lab config (--tier daily / google / all) + Google flex max_price payload + >1.5x single-call price guard
-    assert len(DAILY_MODELS) == 5 and len(GOOGLE_MODELS) == 1 and len(ALL_PINNED_MODELS) == 6
+    # 11. v0.4: 5-lab config (--tier daily / google / all) + Google flex max_price payload + single-call price guard ($0.011)
+    assert len(DAILY_MODELS) == 4 and len(GOOGLE_MODELS) == 1 and len(ALL_PINNED_MODELS) == 5
     assert GOOGLE_MODELS[0]["model"] == "google/gemini-helium"
-    assert all(m["model"] != "google/gemini-3.8-flash" for m in ALL_PINNED_MODELS)
+    assert all(m["model"] not in ("google/gemini-3.8-flash", "deepseek/deepseek-v4.1-flash-1214") for m in ALL_PINNED_MODELS)
 
     g_payload = _build_openrouter_payload(GOOGLE_MODELS[0], all_tasks[0])
-    assert g_payload["provider"]["order"] == ["Google AI Studio"]
+    assert g_payload["provider"]["order"] == ["google-ai-studio/flex"]
     assert g_payload["provider"]["allow_fallbacks"] is False
     assert g_payload["provider"]["max_price"] == {"prompt": 0.85, "completion": 4.00}
     assert g_payload["provider"]["sort"] == "price"
-    assert exceeds_single_call_price_guard(GOOGLE_MODELS[0], 0.0039) is False
-    assert exceeds_single_call_price_guard(GOOGLE_MODELS[0], 0.0078) is True
+    assert exceeds_single_call_price_guard(GOOGLE_MODELS[0], 0.0078) is False
+    assert exceeds_single_call_price_guard(GOOGLE_MODELS[0], 0.0120) is True
 
     with tempfile.TemporaryDirectory() as td:
-        for tier, exp_calls in (("daily", 160), ("google", 32), ("all", 192)):
+        for tier, exp_calls in (("daily", 80), ("google", 20), ("all", 100)):
             r = subprocess.run(
                 [
                     sys.executable,
@@ -268,7 +271,7 @@ def run_all_tests() -> None:
                 check=True,
             )
             j = json.loads(r.stdout)
-            assert j["network_calls"] == 0 and j["tasks_per_model"] == 32 and j["total_calls_planned"] == exp_calls
+            assert j["network_calls"] == 0 and j["tasks_per_model"] == 20 and j["total_calls_planned"] == exp_calls
     passed += 1
 
     # 12. v0.4: Ed25519 chain sign + verify_chain (cryptography + openssl) + 1-byte tamper detection + STATUS.md
@@ -328,13 +331,13 @@ def run_all_tests() -> None:
             "total_calls": 64,
             "total_cost_usd": 0.03,
             "per_model": {
-                "deepseek/deepseek-v4.1-flash-1214": {
-                    "expected_provider": "DeepSeek",
-                    "calls": 32, "unobserved": 0, "provider_mismatch": 0,
-                    "verdict_ok_count": 8, "system_fingerprint_null_count": 32,
-                    "traps_caught": 24, "traps_observed": 24, "traps_total": 24,
-                    "control_false_alarms": 0, "controls_observed": 8, "controls_total": 8,
-                    "avg_token_survival": 1.0, "cost_usd": 0.02112,
+                "z-ai/glm-5.3-flash": {
+                    "expected_provider": "Z.AI",
+                    "calls": 20, "unobserved": 0, "provider_mismatch": 0,
+                    "verdict_ok_count": 5, "system_fingerprint_null_count": 20,
+                    "traps_caught": 15, "traps_observed": 15, "traps_total": 15,
+                    "control_false_alarms": 0, "controls_observed": 5, "controls_total": 5,
+                    "avg_token_survival": 1.0, "cost_usd": 0.01236,
                 }
             },
         }
@@ -342,7 +345,7 @@ def run_all_tests() -> None:
         active_ids = [m["model"] for m in ALL_PINNED_MODELS]
         md = render_status_md(d2_partial, sig_status="VERIFIED (openssl)", history_dir=hist_dir, active_models=active_ids)
         assert "VERIFIED (openssl)" in md and "openssl pkeyutl -verify" in md
-        assert "deepseek/deepseek-v4.1-flash-1214" in md and "`2027-01-02`" in md
+        assert "z-ai/glm-5.3-flash" in md and "`2027-01-02`" in md
         assert "openai/gpt-6-luna" in md and "anthropic/claude-haiku-5.5" in md and "`2027-01-01`" in md
         # Retired google/gemini-3.8-flash must NOT be in main table, only in 1-line archive note
         table_part, _, archive_part = md.partition("> Archived models (historical):")
@@ -350,7 +353,258 @@ def run_all_tests() -> None:
         assert "google/gemini-3.8-flash" in archive_part
     passed += 1
 
-    print(f"RELEASE_TESTS_PASSED: {passed}/12")
+    # 13. v0.4 telemetry patch: OpenRouter headers, generation_id/metadata parsing, canonical_slug Checkpoint & CLI auto-archive
+    hdrs = _build_openrouter_headers("dummy-key")
+    assert hdrs["X-OpenRouter-Metadata"] == "enabled" and hdrs["X-OpenRouter-Cache"] == "false"
+
+    raw_with_null_fp = {
+        "id": "gen-abc123",
+        "model": "openai/gpt-6-luna",
+        "provider": "OpenAI",
+        "system_fingerprint": None,
+        "openrouter_metadata": {"endpoint_id": "ep-1"},
+        "created": 1798788000,
+        "choices": [{"message": {"content": "VERDICT: OK"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.0002},
+    }
+    parsed1 = _parse_openrouter_response(raw_with_null_fp, "Thu, 01 Jan 2027 07:00:00 GMT", DAILY_MODELS[0])
+    assert parsed1["generation_id"] == "gen-abc123"
+    assert parsed1["system_fingerprint"] is None and parsed1["system_fingerprint_key_present"] is True
+    assert "system_fingerprint" in parsed1["raw_top_level_keys"]
+    assert parsed1["openrouter_metadata"] == {"endpoint_id": "ep-1"}
+
+    raw_without_fp = {k: v for k, v in raw_with_null_fp.items() if k != "system_fingerprint"}
+    parsed2 = _parse_openrouter_response(raw_without_fp, None, DAILY_MODELS[0])
+    assert parsed2["system_fingerprint"] is None and parsed2["system_fingerprint_key_present"] is False
+
+    # CLI --status-md default 6-lab filter auto-archives google/gemini-3.8-flash & renders Checkpoint date
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        h_dir = td_p / "history"
+        h_dir.mkdir()
+        (h_dir / "2027-01-01.json").write_text(json.dumps(export_latest_from_summary(fixture_sum, generated_at_utc="2027-01-01T07:00:00Z")), encoding="utf-8")
+        d2_sum_p = td_p / "d2_sum.json"
+        d2_sum_p.write_text(json.dumps({
+            "date_utc": "2027-01-02",
+            "batch_prereg_sha256": "f00d",
+            "total_calls": 32,
+            "total_cost_usd": 0.021,
+            "per_model": {
+                "z-ai/glm-5.3-flash": {
+                    "expected_provider": "Z.AI",
+                    "canonical_slug": "z-ai/glm-5.3-flash-20260826",
+                    "calls": 20, "unobserved": 0, "provider_mismatch": 0,
+                    "verdict_ok_count": 5, "system_fingerprint_null_count": 20,
+                    "traps_caught": 15, "traps_observed": 15, "traps_total": 15,
+                    "control_false_alarms": 0, "controls_observed": 5, "controls_total": 5,
+                    "avg_token_survival": 1.0, "cost_usd": 0.01236,
+                }
+            },
+        }), encoding="utf-8")
+        out_j = td_p / "latest.json"
+        out_md = td_p / "STATUS.md"
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "stats_engine.py"),
+                "--summary", str(d2_sum_p),
+                "--out", str(out_j),
+                "--history-dir", str(h_dir),
+                "--status-md", str(out_md),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        j_out = json.loads(out_j.read_text(encoding="utf-8"))
+        assert j_out["models"]["z-ai/glm-5.3-flash"]["canonical_slug"] == "z-ai/glm-5.3-flash-20260826"
+        md_out = out_md.read_text(encoding="utf-8")
+        assert "`2026-08-26`" in md_out
+        t_part, _, a_part = md_out.partition("> Archived models (historical):")
+        assert "google/gemini-3.8-flash" not in t_part and "google/gemini-3.8-flash" in a_part
+    passed += 1
+
+    # 14. Fix #1: retry/backoff on transient HTTP 503/429 & TimeoutError; zero retry on HTTP 400
+    import io
+    import urllib.error
+
+    class _FakeResp:
+        status = 200
+        headers = {"Date": "Thu, 01 Jan 2027 07:00:00 GMT"}
+
+        def __init__(self, payload: dict):
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    sleeps_a: list[float] = []
+    attempts_a = {"n": 0}
+
+    def fake_urlopen_transient(req, timeout=45):
+        attempts_a["n"] += 1
+        if attempts_a["n"] == 1:
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"temp"))
+        if attempts_a["n"] == 2:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"rate"))
+        return _FakeResp(raw_with_null_fp)
+
+    res_retry = _call_openrouter_once(
+        "dummy-key",
+        DAILY_MODELS[0],
+        all_tasks[0],
+        sleep_fn=sleeps_a.append,
+        urlopen_fn=fake_urlopen_transient,
+    )
+    assert res_retry["ok"] is True and res_retry["retry_count"] == 2 and res_retry["http_status"] == 200
+    assert len(sleeps_a) == 2 and (1.0 <= sleeps_a[0] <= 1.5) and (3.0 <= sleeps_a[1] <= 3.5)
+
+    sleeps_b: list[float] = []
+
+    def fake_urlopen_400(req, timeout=45):
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"bad prompt"))
+
+    res_400 = _call_openrouter_once(
+        "dummy-key",
+        DAILY_MODELS[0],
+        all_tasks[0],
+        sleep_fn=sleeps_b.append,
+        urlopen_fn=fake_urlopen_400,
+    )
+    assert res_400["ok"] is False and res_400["retry_count"] == 0 and res_400["http_status"] == 400
+    assert len(sleeps_b) == 0
+
+    sleeps_c: list[float] = []
+
+    def fake_urlopen_timeout(req, timeout=45):
+        raise TimeoutError("timed out")
+
+    res_to = _call_openrouter_once(
+        "dummy-key",
+        DAILY_MODELS[0],
+        all_tasks[0],
+        sleep_fn=sleeps_c.append,
+        urlopen_fn=fake_urlopen_timeout,
+    )
+    assert res_to["ok"] is False and res_to["retry_count"] == 2 and len(sleeps_c) == 2
+    passed += 1
+
+    # 15. Fix #2: UNOBSERVED split into api_error vs format_drift + soft N/A fallback for Day 1
+    ev_api = evaluate_summary(None, ctrl_t, call_ok=False)
+    assert ev_api["status"] == "UNOBSERVED" and ev_api["unobserved_kind"] == "api_error"
+    ev_len = evaluate_summary("truncated summary without verdict", ctrl_t, call_ok=True, finish_reason="length")
+    assert ev_len["status"] == "UNOBSERVED" and ev_len["unobserved_kind"] == "api_error"
+    ev_fmt = evaluate_summary("complete summary with VERDICT: OK in middle\nTrailing note.", ctrl_t, call_ok=True, finish_reason="stop")
+    assert ev_fmt["status"] == "UNOBSERVED" and ev_fmt["unobserved_kind"] == "format_drift"
+
+    split_sum = {
+        "date_utc": "2027-01-02",
+        "batch_prereg_sha256": "split123",
+        "total_calls": 32,
+        "total_cost_usd": 0.01,
+        "per_model": {
+            "openai/gpt-6-luna": {
+                "expected_provider": "OpenAI",
+                "calls": 32, "unobserved": 3, "api_error_count": 1, "format_drift_count": 2,
+                "provider_mismatch": 0,
+                "traps_caught": 21, "traps_observed": 21, "traps_total": 24,
+                "control_false_alarms": 0, "controls_observed": 8, "controls_total": 8,
+                "avg_token_survival": 0.99, "cost_usd": 0.01,
+            }
+        },
+    }
+    latest_split = export_latest_from_summary(split_sum, generated_at_utc="2027-01-02T07:00:00Z")
+    m_sp = latest_split["models"]["openai/gpt-6-luna"]
+    assert m_sp["unobserved_count"] == 3 and m_sp["api_error_count"] == 1 and m_sp["format_drift_count"] == 2
+    md_sp = render_status_md(latest_split, sig_status="UNSIGNED")
+    assert "3 (1/2)" in md_sp
+    # Day 1 fixture without api_error_count/format_drift_count falls back to N/A
+    md_d1 = render_status_md(latest, sig_status="UNSIGNED")
+    assert "0 (N/A)" in md_d1
+    passed += 1
+
+    # 16. Fix #3: real 7-day window_7d aggregation across 3 days (excluding >7d old) + stdlib OpenSSL signing
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        h_dir = td_p / "history"
+        h_dir.mkdir()
+
+        def _make_day(dt: str, n_obs: int, k_fail: int, legacy: bool = False) -> dict:
+            m_entry = {
+                "expected_provider": "OpenAI",
+                "status": "BASELINE_ONLY",
+                "n": n_obs,
+                "unobserved_count": 0,
+                "window_7d": {"n": n_obs, "k": k_fail, "rate": round(k_fail / n_obs, 4)},
+            }
+            if not legacy:
+                m_entry["day"] = {"n": n_obs, "k": k_fail}
+            return {"date_utc": dt, "models": {"openai/gpt-6-luna": m_entry}}
+
+        # Out-of-window (8 days before 2027-01-03 -> 2026-12-26) must NOT be included
+        (h_dir / "2026-12-26.json").write_text(json.dumps(_make_day("2026-12-26", 32, 9)), encoding="utf-8")
+        # Day 1 (legacy genesis without "day" block)
+        (h_dir / "2027-01-01.json").write_text(json.dumps(_make_day("2027-01-01", 30, 0, legacy=True)), encoding="utf-8")
+        # Day 2 (with explicit "day" block AND larger cumulative window_7d to prove no double-counting)
+        d2_hist = _make_day("2027-01-02", 32, 1, legacy=False)
+        d2_hist["models"]["openai/gpt-6-luna"]["window_7d"] = {"n": 62, "k": 1, "window_days": 2, "rate": 0.0161}
+        (h_dir / "2027-01-02.json").write_text(json.dumps(d2_hist), encoding="utf-8")
+
+        d3_sum = {
+            "date_utc": "2027-01-03",
+            "batch_prereg_sha256": "day3sha",
+            "total_calls": 32,
+            "total_cost_usd": 0.01,
+            "per_model": {
+                "openai/gpt-6-luna": {
+                    "expected_provider": "OpenAI",
+                    "calls": 32, "unobserved": 0, "api_error_count": 0, "format_drift_count": 0,
+                    "provider_mismatch": 0,
+                    "traps_caught": 22, "traps_observed": 24, "traps_total": 24,
+                    "control_false_alarms": 0, "controls_observed": 8, "controls_total": 8,
+                    "avg_token_survival": 1.0, "cost_usd": 0.01,
+                }
+            },
+        }
+        d3_latest = export_latest_from_summary(d3_sum, generated_at_utc="2027-01-03T07:00:00Z", history_dir=h_dir)
+        w3 = d3_latest["models"]["openai/gpt-6-luna"]["window_7d"]
+        # 30 (Day 1) + 32 (Day 2) + 32 (Day 3) = 94; failures: 0 + 1 + 2 = 3; window_days = 3
+        assert w3["n"] == 94 and w3["k"] == 3 and w3["window_days"] == 3, f"Unexpected window_7d: {w3}"
+        assert d3_latest["models"]["openai/gpt-6-luna"]["day"] == {"n": 32, "k": 2}
+
+        # Stdlib OpenSSL signing fallback check (prefer_openssl=True)
+        priv_ossl = Ed25519PrivateKey.generate()
+        seed_ossl_b64 = base64.b64encode(
+            priv_ossl.private_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PrivateFormat.Raw,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        pub_ossl = td_p / "pub_ossl.pem"
+        pub_ossl.write_bytes(
+            priv_ossl.public_key().public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+        msg_p = td_p / "msg.json"
+        sig_p = td_p / "msg.json.sig"
+        msg_p.write_text('{"ok": true}\n', encoding="utf-8")
+        sign_file_ed25519(msg_p, sig_p, private_key_b64=seed_ossl_b64, prefer_openssl=True)
+        assert sig_p.stat().st_size == 64
+        ok_c, _ = verify_ed25519_signature(msg_p, sig_p, pub_ossl, prefer_openssl=False)
+        ok_o, _ = verify_ed25519_signature(msg_p, sig_p, pub_ossl, prefer_openssl=True)
+        assert ok_c is True and ok_o is True
+    passed += 1
+
+    print(f"RELEASE_TESTS_PASSED: {passed}/16")
     print(f"INVARIANTS: 100/100 passed, avg_lines={avg_lines:.1f}, svc_short_hits=0")
     print(f"THREAD_SAFE_BUDGET_GUARD: PASS (5/12 reserved, spent=${guard.spent_usd:.2f} <= $0.10, tripped={guard.tripped})")
     print(f"BASELINE_ONLY_VS_DEGRADED: PASS (baseline_only={st_base_only['status']}, deg_unobs={st_base_deg1['status']}, deg_prov={st_base_deg2['status']})")

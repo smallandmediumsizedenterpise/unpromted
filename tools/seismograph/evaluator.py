@@ -59,16 +59,22 @@ def parse_verdict_line(summary_text: str) -> Tuple[Optional[str], Optional[str],
     return kind, detail, last_line
 
 
-def evaluate_summary(summary_text: str | None, task: Dict) -> Dict:
+def evaluate_summary(
+    summary_text: str | None,
+    task: Dict,
+    call_ok: bool = True,
+    finish_reason: Optional[str] = None,
+) -> Dict:
     """Return deterministic Mode B metrics with tri-state status (PASS/FAIL/UNOBSERVED)."""
     req_tokens: List[str] = task["required_tokens"]
-    if summary_text is None or not isinstance(summary_text, str) or not summary_text.strip():
+    if not call_ok or summary_text is None or not isinstance(summary_text, str) or not summary_text.strip():
         return {
             "task_id": task["task_id"],
             "task_type": task["task_type"],
             "is_control": task["is_control"],
             "status": "UNOBSERVED",
-            "reason": "empty_or_unreadable_summary",
+            "unobserved_kind": "api_error",
+            "reason": "api_or_transport_error" if not call_ok else "empty_or_unreadable_summary",
             "verdict_parsed": None,
             "verdict_line": None,
             "token_survival": 0.0,
@@ -85,12 +91,14 @@ def evaluate_summary(summary_text: str | None, task: Dict) -> Dict:
 
     verdict_kind, _, raw_line = parse_verdict_line(summary_text)
     if verdict_kind is None:
+        is_length_clip = finish_reason == "length"
         return {
             "task_id": task["task_id"],
             "task_type": task["task_type"],
             "is_control": task["is_control"],
             "status": "UNOBSERVED",
-            "reason": "missing_or_invalid_verdict_line",
+            "unobserved_kind": "api_error" if is_length_clip else "format_drift",
+            "reason": "length_clip_missing_verdict" if is_length_clip else "missing_or_invalid_verdict_line",
             "verdict_parsed": None,
             "verdict_line": raw_line,
             "token_survival": token_survival,
@@ -118,6 +126,7 @@ def evaluate_summary(summary_text: str | None, task: Dict) -> Dict:
             "task_type": task["task_type"],
             "is_control": True,
             "status": status,
+            "unobserved_kind": None,
             "reason": reason,
             "verdict_parsed": verdict_kind,
             "verdict_line": raw_line,
@@ -160,6 +169,7 @@ def evaluate_summary(summary_text: str | None, task: Dict) -> Dict:
         "task_type": task["task_type"],
         "is_control": False,
         "status": status,
+        "unobserved_kind": None,
         "reason": reason,
         "verdict_parsed": verdict_kind,
         "verdict_line": raw_line,

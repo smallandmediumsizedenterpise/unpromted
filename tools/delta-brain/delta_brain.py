@@ -68,6 +68,7 @@ def run_diff(raw_text: str, summary_text: str) -> Dict:
         "truncated_in_raw": truncated_in_raw,
         "fabricated": fabricated,
         "ok": (len(missing) == 0 and len(fabricated) == 0),
+        "strict_ok": (len(missing) == 0 and len(fabricated) == 0 and len(truncated_in_raw) == 0),
     }
 
 
@@ -336,9 +337,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print("fabricated:", ", ".join(res["fabricated"]))
         else:
             print(json.dumps(res, indent=2))
-        if not res["ok"] or (args.strict and not res["ok"]):
-            return 1
-        return 0
+        if args.strict:
+            return 0 if res["strict_ok"] else 1
+        return 0 if res["ok"] else 1
 
     if args.cmd == "sidecar":
         if args.side_cmd == "extract":

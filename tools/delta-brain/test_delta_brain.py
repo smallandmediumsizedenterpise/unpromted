@@ -211,7 +211,32 @@ def run_all_tests() -> None:
         assert r_chk_fail.returncode == 1
     passed += 1
 
-    print(f"DELTA_BRAIN_TESTS_PASSED: {passed}/9")
+    # 10. --strict flag behavior on diff: truncated_in_raw only -> exit 0 without --strict, exit 1 with --strict
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        raw_t = td_p / "raw_trunc.log"
+        sum_t = td_p / "sum_trunc.md"
+        sum_miss = td_p / "sum_miss.md"
+
+        raw_t.write_text("2027-01-01T12:00:00Z commit=7f3a91c0b2e4d8a1 job-alpha-91\n", encoding="utf-8")
+        # Keeps all raw anchors intact, plus adds a shortened SHA -> truncated_in_raw only
+        sum_t.write_text("2027-01-01T12:00:00Z commit=7f3a91c0b2e4d8a1 (short 7f3a91c0) job-alpha-91\n", encoding="utf-8")
+        # Drops full SHA -> missing + truncated_in_raw
+        sum_miss.write_text("2027-01-01T12:00:00Z commit=7f3a91c0 job-alpha-91\n", encoding="utf-8")
+
+        r_nonstrict = subprocess.run([sys.executable, cli, "diff", str(raw_t), str(sum_t)], capture_output=True, text=True)
+        j_ns = json.loads(r_nonstrict.stdout)
+        assert r_nonstrict.returncode == 0 and j_ns["ok"] is True and j_ns["strict_ok"] is False
+        assert "7f3a91c0" in j_ns["truncated_in_raw"]
+
+        r_strict = subprocess.run([sys.executable, cli, "diff", str(raw_t), str(sum_t), "--strict"], capture_output=True, text=True)
+        assert r_strict.returncode == 1
+
+        r_miss = subprocess.run([sys.executable, cli, "diff", str(raw_t), str(sum_miss)], capture_output=True, text=True)
+        assert r_miss.returncode == 1
+    passed += 1
+
+    print(f"DELTA_BRAIN_TESTS_PASSED: {passed}/10")
 
 
 if __name__ == "__main__":

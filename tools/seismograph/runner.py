@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import sys
 import threading
 import time
@@ -56,58 +57,46 @@ DAILY_MODELS = [
         "est_out_tokens": 460.0,
     },
     {
-        "model": "deepseek/deepseek-v4.1-flash-1214",
-        "provider_order": ["DeepSeek"],
-        "expected_provider": "DeepSeek",
-        "reasoning": {"effort": "none"},
-        "temperature": 0,
-        "seed": None,
-        "max_tokens": 1024,
-        "est_in_per_1m": 0.15,
-        "est_out_per_1m": 0.60,
-        "est_out_tokens": 380.0,
-    },
-    {
         "model": "z-ai/glm-5.3-flash",
-        "provider_order": ["Z.AI"],
+        "provider_order": ["z-ai/fp8"],
         "expected_provider": "Z.AI",
-        "reasoning": {"effort": "none"},
+        "reasoning": {"effort": "minimal"},
         "temperature": 0,
         "seed": None,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.50,
-        "est_out_tokens": 380.0,
+        "est_out_tokens": 450.0,
     },
     {
         "model": "meta/muse-ember-1.1",
-        "provider_order": ["Meta"],
+        "provider_order": ["meta"],
         "expected_provider": "Meta",
-        "reasoning": {"effort": "none"},
+        "reasoning": {"effort": "minimal"},
         "temperature": 0,
         "seed": None,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "est_in_per_1m": 0.07,
         "est_out_per_1m": 0.35,
-        "est_out_tokens": 380.0,
+        "est_out_tokens": 450.0,
     },
 ]
 
 GOOGLE_MODELS = [
     {
         "model": "google/gemini-helium",
-        "provider_order": ["Google AI Studio"],
+        "provider_order": ["google-ai-studio/flex"],
         "expected_provider": "Google AI Studio",
         "provider_max_price": {"prompt": 0.85, "completion": 4.00},
         "provider_sort": "price",
-        "max_single_call_usd": 0.0065,
+        "max_single_call_usd": 0.011,
         "reasoning": {"effort": "minimal"},
         "temperature": 0,
         "seed": 20261231,
-        "max_tokens": 1536,
+        "max_tokens": 2048,
         "est_in_per_1m": 0.75,
         "est_out_per_1m": 3.75,
-        "est_out_tokens": 380.0,
+        "est_out_tokens": 450.0,
     },
 ]
 
@@ -240,6 +229,25 @@ def _fetch_openrouter_balance(api_key: str, timeout: int = 15) -> Dict:
         return {"ok": False, "error": str(exc)[:160]}
 
 
+def fetch_canonical_slugs(model_ids: List[str], timeout: int = 15) -> Tuple[Dict[str, Optional[str]], Optional[str]]:
+    """Read-only GET /api/v1/models ($0) to record current canonical_slug per model without failing the run."""
+    slugs: Dict[str, Optional[str]] = {mid: None for mid in model_ids}
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/models",
+        headers={"Accept": "application/json", "User-Agent": "seismograph-catalog/0.4"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+        by_id = {x["id"]: x.get("canonical_slug") for x in (raw.get("data") or []) if isinstance(x, dict) and "id" in x}
+        for mid in model_ids:
+            slugs[mid] = by_id.get(mid)
+        return slugs, None
+    except Exception as exc:
+        return slugs, str(exc)[:160]
+
+
 def _save_prereg_manifest(out_dir: Path, date_utc: str, models: List[Dict], tasks: List[Dict], prereg_sha256: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -306,70 +314,138 @@ def exceeds_single_call_price_guard(cfg: Dict, actual_cost_usd: float) -> bool:
     return bool(cap is not None and float(actual_cost_usd) > float(cap))
 
 
-def _call_openrouter_once(api_key: str, cfg: Dict, task: Dict, timeout: int = 45) -> Dict:
-    payload = _build_openrouter_payload(cfg, task)
+def _build_openrouter_headers(api_key: str) -> Dict[str, str]:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-OpenRouter-Metadata": "enabled",
+        "X-OpenRouter-Cache": "false",
+    }
 
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            upstream_date = resp.headers.get("Date")
-            raw = json.loads(resp.read().decode("utf-8", errors="replace"))
-        choice = (raw.get("choices") or [{}])[0]
-        text = (choice.get("message") or {}).get("content")
-        finish_reason = choice.get("finish_reason")
-        usage = raw.get("usage") or {}
-        prompt_toks = int(usage.get("prompt_tokens") or 0)
-        comp_toks = int(usage.get("completion_tokens") or 0)
-        comp_details = usage.get("completion_tokens_details") or {}
-        reas_toks = int(comp_details.get("reasoning_tokens") or 0)
-        cost_usd, cost_source = compute_call_cost(usage.get("cost"), prompt_toks, comp_toks, cfg)
-        actual_provider = raw.get("provider")
-        expected_p = cfg.get("expected_provider")
-        return {
-            "ok": True,
-            "summary_text": text,
-            "upstream_http_date": upstream_date,
-            "model_returned": raw.get("model"),
-            "provider_actual": actual_provider,
-            "expected_provider": expected_p,
-            "provider_mismatch": bool(expected_p and actual_provider != expected_p),
-            "system_fingerprint": raw.get("system_fingerprint"),
-            "provider_created": raw.get("created"),
-            "finish_reason": finish_reason,
-            "prompt_tokens": prompt_toks,
-            "completion_tokens": comp_toks,
-            "reasoning_tokens": reas_toks,
-            "cost_usd": cost_usd,
-            "cost_source": cost_source,
-        }
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        return {
-            "ok": False,
-            "error": str(exc)[:240],
-            "summary_text": None,
-            "upstream_http_date": None,
-            "model_returned": None,
-            "provider_actual": None,
-            "expected_provider": cfg.get("expected_provider"),
-            "provider_mismatch": False,
-            "system_fingerprint": None,
-            "provider_created": None,
-            "finish_reason": None,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "reasoning_tokens": 0,
-            "cost_usd": 0.0,
-            "cost_source": "error",
-        }
+
+def _parse_openrouter_response(raw: Dict, upstream_date: Optional[str], cfg: Dict) -> Dict:
+    choice = (raw.get("choices") or [{}])[0]
+    text = (choice.get("message") or {}).get("content")
+    finish_reason = choice.get("finish_reason")
+    usage = raw.get("usage") or {}
+    prompt_toks = int(usage.get("prompt_tokens") or 0)
+    comp_toks = int(usage.get("completion_tokens") or 0)
+    comp_details = usage.get("completion_tokens_details") or {}
+    reas_toks = int(comp_details.get("reasoning_tokens") or 0)
+    cost_usd, cost_source = compute_call_cost(usage.get("cost"), prompt_toks, comp_toks, cfg)
+    actual_provider = raw.get("provider")
+    expected_p = cfg.get("expected_provider")
+    return {
+        "ok": True,
+        "summary_text": text,
+        "generation_id": raw.get("id"),
+        "upstream_http_date": upstream_date,
+        "model_returned": raw.get("model"),
+        "provider_actual": actual_provider,
+        "expected_provider": expected_p,
+        "provider_mismatch": bool(expected_p and actual_provider != expected_p),
+        "system_fingerprint": raw.get("system_fingerprint"),
+        "system_fingerprint_key_present": ("system_fingerprint" in raw),
+        "raw_top_level_keys": sorted(raw.keys()) if isinstance(raw, dict) else [],
+        "openrouter_metadata": raw.get("openrouter_metadata"),
+        "provider_created": raw.get("created"),
+        "finish_reason": finish_reason,
+        "prompt_tokens": prompt_toks,
+        "completion_tokens": comp_toks,
+        "reasoning_tokens": reas_toks,
+        "cost_usd": cost_usd,
+        "cost_source": cost_source,
+    }
+
+
+RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+MAX_TRANSIENT_RETRIES = 2
+
+
+def _call_openrouter_once(
+    api_key: str,
+    cfg: Dict,
+    task: Dict,
+    timeout: int = 45,
+    max_retries: int = MAX_TRANSIENT_RETRIES,
+    sleep_fn=time.sleep,
+    urlopen_fn=urllib.request.urlopen,
+) -> Dict:
+    payload = _build_openrouter_payload(cfg, task)
+    body_bytes = json.dumps(payload).encode("utf-8")
+    headers = _build_openrouter_headers(api_key)
+
+    retries_used = 0
+    last_error = ""
+    last_http_status: Optional[int] = None
+
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=body_bytes,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urlopen_fn(req, timeout=timeout) as resp:
+                http_status = getattr(resp, "status", None) or getattr(resp, "code", 200)
+                upstream_date = resp.headers.get("Date")
+                raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+            parsed = _parse_openrouter_response(raw, upstream_date, cfg)
+            parsed["retry_count"] = retries_used
+            parsed["http_status"] = int(http_status) if http_status is not None else 200
+            return parsed
+        except urllib.error.HTTPError as exc:
+            last_http_status = exc.code
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:160]
+            except Exception:
+                pass
+            last_error = f"HTTP {exc.code}: {exc.reason}" + (f" | {err_body}" if err_body else "")
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < max_retries:
+                retries_used += 1
+                base_delay = 1.0 if attempt == 0 else 3.0
+                sleep_fn(base_delay + random.uniform(0.0, 0.5))
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            last_error = str(exc)[:240]
+            if attempt < max_retries:
+                retries_used += 1
+                base_delay = 1.0 if attempt == 0 else 3.0
+                sleep_fn(base_delay + random.uniform(0.0, 0.5))
+                continue
+            break
+        except json.JSONDecodeError as exc:
+            last_error = f"JSONDecodeError: {exc}"[:240]
+            break
+
+    return {
+        "ok": False,
+        "http_status": last_http_status,
+        "retry_count": retries_used,
+        "error": last_error[:240],
+        "summary_text": None,
+        "generation_id": None,
+        "upstream_http_date": None,
+        "model_returned": None,
+        "provider_actual": None,
+        "expected_provider": cfg.get("expected_provider"),
+        "provider_mismatch": False,
+        "system_fingerprint": None,
+        "system_fingerprint_key_present": False,
+        "raw_top_level_keys": [],
+        "openrouter_metadata": None,
+        "provider_created": None,
+        "finish_reason": None,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reasoning_tokens": 0,
+        "cost_usd": 0.0,
+        "cost_source": "error",
+    }
 
 
 def _run_model_queue(api_key: str, cfg: Dict, tasks: List[Dict], guard: BudgetGuard) -> Tuple[List[Dict], float, bool]:
@@ -383,7 +459,12 @@ def _run_model_queue(api_key: str, cfg: Dict, tasks: List[Dict], guard: BudgetGu
             break
         call_res = _call_openrouter_once(api_key, cfg, task)
         guard.reconcile(est, call_res["cost_usd"])
-        eval_res = evaluate_summary(call_res["summary_text"], task)
+        eval_res = evaluate_summary(
+            call_res["summary_text"],
+            task,
+            call_ok=bool(call_res.get("ok")),
+            finish_reason=call_res.get("finish_reason"),
+        )
         rows.append({
             "model": cfg["model"],
             "task_id": task["task_id"],
@@ -410,10 +491,12 @@ def _summarize_models(
     results: List[Dict],
     elapsed_by_model: Optional[Dict[str, float]] = None,
     price_guard_by_model: Optional[Dict[str, bool]] = None,
+    canonical_slugs: Optional[Dict[str, Optional[str]]] = None,
 ) -> Dict:
     out = {}
     elapsed_map = elapsed_by_model or {}
     pg_map = price_guard_by_model or {}
+    slug_map = canonical_slugs or {}
     for cfg in models:
         m = cfg["model"]
         m_rows = [r for r in results if r["model"] == m]
@@ -422,6 +505,9 @@ def _summarize_models(
         traps_obs = [r for r in traps if r["eval"]["status"] != "UNOBSERVED"]
         ctrls_obs = [r for r in ctrls if r["eval"]["status"] != "UNOBSERVED"]
         unobs = [r for r in m_rows if r["eval"]["status"] == "UNOBSERVED"]
+        api_err_cnt = sum(1 for r in unobs if r["eval"].get("unobserved_kind") == "api_error")
+        fmt_drift_cnt = sum(1 for r in unobs if r["eval"].get("unobserved_kind") == "format_drift")
+        retry_total = sum(int(r["call"].get("retry_count") or 0) for r in m_rows)
         prov_mis = sum(1 for r in m_rows if r["call"]["provider_mismatch"])
         traps_caught = sum(1 for r in traps_obs if r["eval"]["discrepancy_caught"] is True)
         ctrl_fa = sum(1 for r in ctrls_obs if r["eval"]["control_false_alarm"] is True)
@@ -436,8 +522,12 @@ def _summarize_models(
         avg_reas = sum(r["call"]["reasoning_tokens"] for r in m_rows) / len(m_rows) if m_rows else 0.0
         out[m] = {
             "expected_provider": cfg.get("expected_provider"),
+            "canonical_slug": slug_map.get(m),
             "calls": len(m_rows),
             "unobserved": len(unobs),
+            "api_error_count": api_err_cnt,
+            "format_drift_count": fmt_drift_cnt,
+            "retry_count_total": retry_total,
             "finish_reason_length": len_clips,
             "provider_mismatch": prov_mis,
             "verdict_ok_count": verdict_ok_cnt,
@@ -485,11 +575,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Seismograph LLM runner (Mode B, stdlib only).")
     parser.add_argument("--date-utc", default=datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     parser.add_argument("--salt", default="seismo-v0.1", help="Batch RNG salt for independent runs on the same UTC date")
-    parser.add_argument("--tasks", type=int, default=None, help="Tasks per model (default: 32 for baseline/tier runs, 12 for --self-check)")
+    parser.add_argument("--tasks", type=int, default=None, help="Tasks per model (default: 20 for baseline/tier runs, 12 for --self-check)")
     parser.add_argument("--max-usd", type=float, default=0.10, help="Hard USD cap before stopping")
     parser.add_argument("--dry-run", action="store_true", help="Run locally with 0 network calls (default)")
     parser.add_argument("--live", action="store_true", help="Explicitly enable live OpenRouter calls")
-    parser.add_argument("--tier", choices=("daily", "google", "all"), default="daily", help="Model tier: daily (5), google (1), or all (6)")
+    parser.add_argument("--tier", choices=("daily", "google", "all"), default="daily", help="Model tier: daily (4), google (1), or all (5)")
     parser.add_argument("--self-check", action="store_true", help="Check one user-specified OpenRouter model")
     parser.add_argument("--model", default="", help="OpenRouter model ID for --self-check")
     parser.add_argument("--compare-latest", default="", help="Optional local path to latest.json for comparison")
@@ -497,7 +587,7 @@ def main() -> int:
     args = parser.parse_args()
 
     is_live = bool(args.live) and not bool(args.dry_run)
-    n_tasks = args.tasks if args.tasks is not None else (12 if args.self_check else 32)
+    n_tasks = args.tasks if args.tasks is not None else (12 if args.self_check else 20)
     if args.self_check:
         if not args.model:
             print("ERROR: --self-check requires --model <openrouter_model_id>", file=sys.stderr)
@@ -542,6 +632,10 @@ def main() -> int:
         print("ERROR: OPENROUTER_API_KEY missing", file=sys.stderr)
         return 1
 
+    canonical_slugs, catalog_warn = fetch_canonical_slugs([m["model"] for m in models])
+    if catalog_warn:
+        print(f"WARNING: failed to fetch canonical_slugs: {catalog_warn}", file=sys.stderr)
+
     guard = BudgetGuard(args.max_usd)
     results: List[Dict] = []
     elapsed_by_model: Dict[str, float] = {}
@@ -560,7 +654,13 @@ def main() -> int:
         for row in results:
             fh.write(json.dumps(row) + "\n")
 
-    per_model_sum = _summarize_models(models, results, elapsed_by_model=elapsed_by_model, price_guard_by_model=price_guard_by_model)
+    per_model_sum = _summarize_models(
+        models,
+        results,
+        elapsed_by_model=elapsed_by_model,
+        price_guard_by_model=price_guard_by_model,
+        canonical_slugs=canonical_slugs,
+    )
     balance = _fetch_openrouter_balance(api_key)
     summary_obj = {
         "mode": "SELF_CHECK_LIVE" if args.self_check else "LIVE",
