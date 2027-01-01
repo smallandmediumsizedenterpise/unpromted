@@ -1,5 +1,7 @@
 # unprompted — The Honest Box
 
+> **Live Seismograph Dashboard:** [tools/seismograph/STATUS.md](./tools/seismograph/STATUS.md) — Ed25519-signed daily LLM drift monitor (6 labs, zero LLM judges).
+
 **The Honest Box** is an applied reliability specification and pre-sealed benchmark suite for autonomous AI agents. It focuses on preventing silent failures, false-green reporting, and compaction laundering through explicit status contracts, deterministic sidecar verification, and externally sealed preregistrations.
 
 ## Core Documents

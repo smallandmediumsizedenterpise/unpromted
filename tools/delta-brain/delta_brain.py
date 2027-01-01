@@ -20,8 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-# Ordered longest/most-specific first so ISO timestamps and multi-segment IDs are matched intact.
-ISO_TS_PAT = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})"
+# Ordered longest/most-specific first so ISO timestamps (with or without Z/offset) and multi-segment IDs match intact.
+ISO_TS_PAT = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
 MULTI_ID_PAT = r"(?:job|req|run|cycle)[-_][A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*"
 HEX_HASH_PAT = r"(?=[0-9a-f]*\d)[0-9a-f]{7,40}"
 
@@ -43,13 +43,29 @@ def run_diff(raw_text: str, summary_text: str) -> Dict:
     summ_set = extract_anchors(summary_text)
     survived = sorted(raw_set & summ_set)
     missing = sorted(raw_set - summ_set)
-    fabricated = sorted(summ_set - raw_set)
+    raw_lower = raw_text.lower()
+    truncated_in_raw: List[str] = []
+    fabricated: List[str] = []
+    for tok in sorted(summ_set - raw_set):
+        # Substring check before labeling fabricated: catches shortened hex SHAs and adjacent-char IDs.
+        # Timestamps are checked case-sensitively; hex/IDs case-insensitively.
+        is_ts = bool(re.fullmatch(ISO_TS_PAT, tok))
+        in_raw = (tok in raw_text) if is_ts else (tok.lower() in raw_lower)
+        if not in_raw and is_ts and tok.endswith("Z"):
+            expanded = tok[:-1] + ":00Z"
+            if expanded in raw_text or expanded.lower() in raw_lower:
+                in_raw = True
+        if in_raw:
+            truncated_in_raw.append(tok)
+        else:
+            fabricated.append(tok)
     return {
         "raw_total": len(raw_set),
         "summary_total": len(summ_set),
         "survived_count": len(survived),
         "survival_rate": round(len(survived) / len(raw_set), 4) if raw_set else 1.0,
         "missing": missing,
+        "truncated_in_raw": truncated_in_raw,
         "fabricated": fabricated,
         "ok": (len(missing) == 0 and len(fabricated) == 0),
     }
@@ -125,6 +141,34 @@ def build_sidecar(
         ],
         "superseded_by": superseded_by or [],
     }
+
+
+def latest_state_by_entity(
+    records: Sequence[Tuple[str, str, str, str]],
+) -> Dict[str, Dict[str, str]]:
+    """Return latest record per entity ordered deterministically by (timestamp, int(attempt))."""
+    grouped: Dict[str, List[Tuple[str, str, str, str]]] = {}
+    for rec in records:
+        grouped.setdefault(str(rec[0]), []).append((str(rec[0]), str(rec[1]), str(rec[2]), str(rec[3])))
+
+    out: Dict[str, Dict[str, str]] = {}
+    for entity, rows in grouped.items():
+        def sort_key(r: Tuple[str, str, str, str]) -> Tuple[str, int]:
+            try:
+                att_num = int(r[2])
+            except (TypeError, ValueError):
+                att_num = 0
+            return (r[1], att_num)
+
+        best = max(rows, key=sort_key)
+        best_key = sort_key(best)
+        tied_outcomes = {r[3] for r in rows if sort_key(r) == best_key}
+        out[entity] = {
+            "ts": best[1],
+            "attempt": best[2],
+            "outcome": "AMBIGUOUS" if len(tied_outcomes) > 1 else best[3],
+        }
+    return out
 
 
 def verify_sidecar(

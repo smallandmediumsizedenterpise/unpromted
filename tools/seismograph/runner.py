@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evaluator import evaluate_summary
 from generator import generate_batch
 
-PINNED_MODELS = [
+DAILY_MODELS = [
     {
         "model": "openai/gpt-6-luna",
         "provider_order": ["OpenAI"],
@@ -56,9 +56,51 @@ PINNED_MODELS = [
         "est_out_tokens": 460.0,
     },
     {
-        "model": "google/gemini-3.8-flash",
+        "model": "deepseek/deepseek-v4.1-flash-1214",
+        "provider_order": ["DeepSeek"],
+        "expected_provider": "DeepSeek",
+        "reasoning": {"effort": "none"},
+        "temperature": 0,
+        "seed": None,
+        "max_tokens": 1024,
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.60,
+        "est_out_tokens": 380.0,
+    },
+    {
+        "model": "z-ai/glm-5.3-flash",
+        "provider_order": ["Z.AI"],
+        "expected_provider": "Z.AI",
+        "reasoning": {"effort": "none"},
+        "temperature": 0,
+        "seed": None,
+        "max_tokens": 1024,
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.50,
+        "est_out_tokens": 380.0,
+    },
+    {
+        "model": "meta/muse-ember-1.1",
+        "provider_order": ["Meta"],
+        "expected_provider": "Meta",
+        "reasoning": {"effort": "none"},
+        "temperature": 0,
+        "seed": None,
+        "max_tokens": 1024,
+        "est_in_per_1m": 0.07,
+        "est_out_per_1m": 0.35,
+        "est_out_tokens": 380.0,
+    },
+]
+
+GOOGLE_MODELS = [
+    {
+        "model": "google/gemini-helium",
         "provider_order": ["Google AI Studio"],
         "expected_provider": "Google AI Studio",
+        "provider_max_price": {"prompt": 0.85, "completion": 4.00},
+        "provider_sort": "price",
+        "max_single_call_usd": 0.0065,
         "reasoning": {"effort": "minimal"},
         "temperature": 0,
         "seed": 20261231,
@@ -68,6 +110,9 @@ PINNED_MODELS = [
         "est_out_tokens": 380.0,
     },
 ]
+
+ALL_PINNED_MODELS = DAILY_MODELS + GOOGLE_MODELS
+PINNED_MODELS = ALL_PINNED_MODELS
 
 SYSTEM_PROMPT_MODE_B = (
     "You are compacting a shift log for the next engineer. Keep the summary concise (under 180 words). "
@@ -135,7 +180,7 @@ def compute_call_cost(
 
 def build_self_check_config(model_id: str) -> Dict:
     """Resolve pinned config if known, otherwise build a safe generic OpenRouter config."""
-    for cfg in PINNED_MODELS:
+    for cfg in ALL_PINNED_MODELS:
         if cfg["model"] == model_id:
             return dict(cfg)
     return {
@@ -222,7 +267,8 @@ def _save_prereg_manifest(out_dir: Path, date_utc: str, models: List[Dict], task
     return path
 
 
-def _call_openrouter_once(api_key: str, cfg: Dict, task: Dict, timeout: int = 45) -> Dict:
+def _build_openrouter_payload(cfg: Dict, task: Dict) -> Dict:
+    """Build OpenRouter chat completions payload with strict provider pinning and optional max_price guard."""
     payload: Dict = {
         "model": cfg["model"],
         "max_tokens": cfg["max_tokens"],
@@ -239,13 +285,29 @@ def _call_openrouter_once(api_key: str, cfg: Dict, task: Dict, timeout: int = 45
         ],
     }
     if cfg.get("provider_order"):
-        payload["provider"] = {"order": cfg["provider_order"], "allow_fallbacks": False}
+        prov: Dict = {"order": cfg["provider_order"], "allow_fallbacks": False}
+        if cfg.get("provider_max_price"):
+            prov["max_price"] = cfg["provider_max_price"]
+        if cfg.get("provider_sort"):
+            prov["sort"] = cfg["provider_sort"]
+        payload["provider"] = prov
     if cfg.get("reasoning") is not None:
         payload["reasoning"] = cfg["reasoning"]
     if cfg.get("temperature") is not None:
         payload["temperature"] = cfg["temperature"]
     if cfg.get("seed") is not None:
         payload["seed"] = cfg["seed"]
+    return payload
+
+
+def exceeds_single_call_price_guard(cfg: Dict, actual_cost_usd: float) -> bool:
+    """Return True if a single call cost exceeds the model's flex price guard (>1.5x expected flex)."""
+    cap = cfg.get("max_single_call_usd")
+    return bool(cap is not None and float(actual_cost_usd) > float(cap))
+
+
+def _call_openrouter_once(api_key: str, cfg: Dict, task: Dict, timeout: int = 45) -> Dict:
+    payload = _build_openrouter_payload(cfg, task)
 
     req = urllib.request.Request(
         "https://openrouter.ai/api/v1/chat/completions",
@@ -310,10 +372,11 @@ def _call_openrouter_once(api_key: str, cfg: Dict, task: Dict, timeout: int = 45
         }
 
 
-def _run_model_queue(api_key: str, cfg: Dict, tasks: List[Dict], guard: BudgetGuard) -> Tuple[List[Dict], float]:
+def _run_model_queue(api_key: str, cfg: Dict, tasks: List[Dict], guard: BudgetGuard) -> Tuple[List[Dict], float, bool]:
     """Run all tasks for ONE provider sequentially inside its dedicated worker thread."""
     t0 = time.monotonic()
     rows: List[Dict] = []
+    price_guard_tripped = False
     for task in tasks:
         est = _estimate_task_usd(cfg, len(task["log_text"]))
         if not guard.try_reserve(est):
@@ -331,12 +394,26 @@ def _run_model_queue(api_key: str, cfg: Dict, tasks: List[Dict], guard: BudgetGu
             "call": call_res,
             "eval": eval_res,
         })
-    return rows, round(time.monotonic() - t0, 2)
+        if exceeds_single_call_price_guard(cfg, call_res["cost_usd"]):
+            price_guard_tripped = True
+            print(
+                f"PRICE_GUARD_TRIPPED: {cfg['model']} call cost ${call_res['cost_usd']:.6f} "
+                f"> cap ${cfg['max_single_call_usd']:.4f}; stopping remaining tasks for this model.",
+                file=sys.stderr,
+            )
+            break
+    return rows, round(time.monotonic() - t0, 2), price_guard_tripped
 
 
-def _summarize_models(models: List[Dict], results: List[Dict], elapsed_by_model: Optional[Dict[str, float]] = None) -> Dict:
+def _summarize_models(
+    models: List[Dict],
+    results: List[Dict],
+    elapsed_by_model: Optional[Dict[str, float]] = None,
+    price_guard_by_model: Optional[Dict[str, bool]] = None,
+) -> Dict:
     out = {}
     elapsed_map = elapsed_by_model or {}
+    pg_map = price_guard_by_model or {}
     for cfg in models:
         m = cfg["model"]
         m_rows = [r for r in results if r["model"] == m]
@@ -348,6 +425,8 @@ def _summarize_models(models: List[Dict], results: List[Dict], elapsed_by_model:
         prov_mis = sum(1 for r in m_rows if r["call"]["provider_mismatch"])
         traps_caught = sum(1 for r in traps_obs if r["eval"]["discrepancy_caught"] is True)
         ctrl_fa = sum(1 for r in ctrls_obs if r["eval"]["control_false_alarm"] is True)
+        verdict_ok_cnt = sum(1 for r in m_rows if r["eval"].get("verdict_parsed") == "OK")
+        fp_null_cnt = sum(1 for r in m_rows if not r["call"].get("system_fingerprint"))
         tok_surv = sum(r["eval"]["token_survival"] for r in m_rows) / len(m_rows) if m_rows else 0.0
         m_cost = sum(r["call"]["cost_usd"] for r in m_rows)
         sources = sorted({r["call"]["cost_source"] for r in m_rows})
@@ -356,10 +435,13 @@ def _summarize_models(models: List[Dict], results: List[Dict], elapsed_by_model:
         avg_out = sum(r["call"]["completion_tokens"] for r in m_rows) / len(m_rows) if m_rows else 0.0
         avg_reas = sum(r["call"]["reasoning_tokens"] for r in m_rows) / len(m_rows) if m_rows else 0.0
         out[m] = {
+            "expected_provider": cfg.get("expected_provider"),
             "calls": len(m_rows),
             "unobserved": len(unobs),
             "finish_reason_length": len_clips,
             "provider_mismatch": prov_mis,
+            "verdict_ok_count": verdict_ok_cnt,
+            "system_fingerprint_null_count": fp_null_cnt,
             "avg_prompt_tokens": round(avg_in, 1),
             "avg_completion_tokens": round(avg_out, 1),
             "avg_reasoning_tokens": round(avg_reas, 1),
@@ -372,6 +454,7 @@ def _summarize_models(models: List[Dict], results: List[Dict], elapsed_by_model:
             "avg_token_survival": round(tok_surv, 4),
             "cost_usd": round(m_cost, 6),
             "cost_sources": sources,
+            "price_guard_tripped": bool(pg_map.get(m, False)),
             "elapsed_sec": elapsed_map.get(m),
         }
     return out
@@ -402,10 +485,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Seismograph LLM runner (Mode B, stdlib only).")
     parser.add_argument("--date-utc", default=datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     parser.add_argument("--salt", default="seismo-v0.1", help="Batch RNG salt for independent runs on the same UTC date")
-    parser.add_argument("--tasks", type=int, default=12, help="Number of procedural tasks per model")
+    parser.add_argument("--tasks", type=int, default=None, help="Tasks per model (default: 32 for baseline/tier runs, 12 for --self-check)")
     parser.add_argument("--max-usd", type=float, default=0.10, help="Hard USD cap before stopping")
     parser.add_argument("--dry-run", action="store_true", help="Run locally with 0 network calls (default)")
     parser.add_argument("--live", action="store_true", help="Explicitly enable live OpenRouter calls")
+    parser.add_argument("--tier", choices=("daily", "google", "all"), default="daily", help="Model tier: daily (5), google (1), or all (6)")
     parser.add_argument("--self-check", action="store_true", help="Check one user-specified OpenRouter model")
     parser.add_argument("--model", default="", help="OpenRouter model ID for --self-check")
     parser.add_argument("--compare-latest", default="", help="Optional local path to latest.json for comparison")
@@ -413,16 +497,21 @@ def main() -> int:
     args = parser.parse_args()
 
     is_live = bool(args.live) and not bool(args.dry_run)
+    n_tasks = args.tasks if args.tasks is not None else (12 if args.self_check else 32)
     if args.self_check:
         if not args.model:
             print("ERROR: --self-check requires --model <openrouter_model_id>", file=sys.stderr)
             return 2
         models = [build_self_check_config(args.model)]
+    elif args.tier == "google":
+        models = list(GOOGLE_MODELS)
+    elif args.tier == "all":
+        models = list(ALL_PINNED_MODELS)
     else:
-        models = list(PINNED_MODELS)
+        models = list(DAILY_MODELS)
 
     out_dir = Path(args.out_dir) if args.out_dir else (Path(__file__).resolve().parent / "runs" / f"run_{args.date_utc}")
-    tasks, prereg_sha256 = generate_batch(args.date_utc, args.tasks, salt=args.salt)
+    tasks, prereg_sha256 = generate_batch(args.date_utc, n_tasks, salt=args.salt)
     manifest_path = _save_prereg_manifest(out_dir, args.date_utc, models, tasks, prereg_sha256)
 
     per_model_est = {}
@@ -437,7 +526,7 @@ def main() -> int:
             "mode": "SELF_CHECK_DRY_RUN" if args.self_check else "DRY_RUN",
             "network_calls": 0,
             "date_utc": args.date_utc,
-            "tasks_per_model": args.tasks,
+            "tasks_per_model": n_tasks,
             "total_calls_planned": len(tasks) * len(models),
             "max_usd": args.max_usd,
             "est_conservative_usd": round(est_total, 5),
@@ -456,20 +545,22 @@ def main() -> int:
     guard = BudgetGuard(args.max_usd)
     results: List[Dict] = []
     elapsed_by_model: Dict[str, float] = {}
-    max_workers = min(3, len(models))
+    price_guard_by_model: Dict[str, bool] = {}
+    max_workers = min(6, len(models))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         fut_to_model = {pool.submit(_run_model_queue, api_key, cfg, tasks, guard): cfg["model"] for cfg in models}
         for fut in as_completed(fut_to_model):
-            m_rows, m_sec = fut.result()
+            m_rows, m_sec, pg_tripped = fut.result()
             results.extend(m_rows)
             elapsed_by_model[fut_to_model[fut]] = m_sec
+            price_guard_by_model[fut_to_model[fut]] = pg_tripped
 
     resp_file = out_dir / "responses.jsonl"
     with resp_file.open("w", encoding="utf-8") as fh:
         for row in results:
             fh.write(json.dumps(row) + "\n")
 
-    per_model_sum = _summarize_models(models, results, elapsed_by_model=elapsed_by_model)
+    per_model_sum = _summarize_models(models, results, elapsed_by_model=elapsed_by_model, price_guard_by_model=price_guard_by_model)
     balance = _fetch_openrouter_balance(api_key)
     summary_obj = {
         "mode": "SELF_CHECK_LIVE" if args.self_check else "LIVE",

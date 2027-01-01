@@ -12,11 +12,15 @@ Five-state machine per model:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import math
+import os
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 def format_p_value(p: float) -> float:
@@ -139,6 +143,7 @@ def export_latest_from_summary(
     baseline_by_model: Optional[Dict[str, Dict[str, int]]] = None,
     confirm_by_model: Optional[Dict[str, Dict[str, int]]] = None,
     generated_at_utc: Optional[str] = None,
+    prev_run_sha256: Optional[str] = None,
 ) -> Dict:
     """Export clean public latest.json directly from a run summary.json (zero raw log text)."""
     ts = generated_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -185,11 +190,14 @@ def export_latest_from_summary(
         )
 
         entry = {
+            "expected_provider": m.get("expected_provider"),
             "status": drift["status"],
             "n": calls,
             "unobserved_count": unobs,
             "unobserved_rate": drift["unobserved_rate"],
             "provider_mismatch_count": prov_mis,
+            "verdict_ok_count": m.get("verdict_ok_count"),
+            "system_fingerprint_null_count": m.get("system_fingerprint_null_count"),
             "trap_catch_rate": round(traps_caught / traps_obs, 4) if traps_obs > 0 else None,
             "control_false_alarm_rate": round(ctrl_fa / ctrls_obs, 4) if ctrls_obs > 0 else None,
             "token_survival_avg": round(tok_surv, 4),
@@ -202,9 +210,10 @@ def export_latest_from_summary(
         models_out[model_id] = entry
 
     return {
-        "schema_version": "seismograph-v0.3",
+        "schema_version": "seismograph-v0.4",
         "generated_at_utc": ts,
         "date_utc": summary_data.get("date_utc"),
+        "prev_run_sha256": prev_run_sha256,
         "mode": "B_single_call_deterministic_eval",
         "k_definition": "verdict_failures (trap_laundered + control_false_alarm)",
         "alpha_stage1": 0.01,
@@ -216,6 +225,204 @@ def export_latest_from_summary(
         "total_cost_usd": summary_data.get("total_cost_usd"),
         "models": models_out,
     }
+
+
+def _load_env_var(name: str) -> str:
+    val = os.environ.get(name, "").strip().strip("'\"")
+    if val:
+        return val
+    for parent in Path(__file__).resolve().parents[:4]:
+        env_file = parent / ".env"
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith(f"{name}="):
+                    return s.split("=", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def sign_file_ed25519(
+    file_path: Path,
+    sig_path: Path,
+    private_key_b64: Optional[str] = None,
+) -> Path:
+    """Create a raw 64-byte detached Ed25519 signature over the exact bytes of file_path."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    b64 = (private_key_b64 or _load_env_var("F916_ED25519_PRIVATE_KEY_B64")).strip()
+    if not b64:
+        raise ValueError("Missing Ed25519 private key (F916_ED25519_PRIVATE_KEY_B64)")
+    seed = base64.b64decode(b64)
+    if len(seed) != 32:
+        raise ValueError(f"Expected 32-byte Ed25519 seed, got {len(seed)}")
+    priv = Ed25519PrivateKey.from_private_bytes(seed)
+    sig = priv.sign(file_path.read_bytes())
+    sig_path.write_bytes(sig)
+    return sig_path
+
+
+def verify_ed25519_signature(
+    file_path: Path,
+    sig_path: Path,
+    pubkey_pem_path: Path,
+    prefer_openssl: bool = False,
+) -> Tuple[bool, str]:
+    """Verify a detached Ed25519 signature via cryptography, with openssl CLI fallback."""
+    if not file_path.is_file() or not sig_path.is_file() or not pubkey_pem_path.is_file():
+        return False, "missing_file"
+
+    if not prefer_openssl:
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+            pub = serialization.load_pem_public_key(pubkey_pem_path.read_bytes())
+            if not isinstance(pub, Ed25519PublicKey):
+                return False, "not_ed25519_key"
+            pub.verify(sig_path.read_bytes(), file_path.read_bytes())
+            return True, "cryptography"
+        except InvalidSignature:
+            return False, "invalid_signature"
+        except ImportError:
+            pass
+
+    proc = subprocess.run(
+        [
+            "openssl", "pkeyutl", "-verify",
+            "-pubin", "-inkey", str(pubkey_pem_path),
+            "-rawin", "-in", str(file_path),
+            "-sigfile", str(sig_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return (proc.returncode == 0), ("openssl" if proc.returncode == 0 else "openssl_invalid_signature")
+
+
+def verify_chain(
+    snapshot_paths: Sequence[Path],
+    pubkey_pem_path: Path,
+    prefer_openssl: bool = False,
+) -> Dict:
+    """Verify prev_run_sha256 hash links and detached .sig Ed25519 signatures across snapshots."""
+    errors: List[str] = []
+    verified = 0
+    prev_sha: Optional[str] = None
+
+    for idx, snap in enumerate(snapshot_paths):
+        raw_bytes = snap.read_bytes()
+        cur_sha = hashlib.sha256(raw_bytes).hexdigest()
+        data = json.loads(raw_bytes.decode("utf-8"))
+        declared_prev = data.get("prev_run_sha256")
+        if idx == 0:
+            if declared_prev is not None and not isinstance(declared_prev, str):
+                errors.append(f"{snap.name}: invalid prev_run_sha256")
+        else:
+            if declared_prev != prev_sha:
+                errors.append(f"{snap.name}: prev_run_sha256 mismatch ({declared_prev} != {prev_sha})")
+
+        sig_path = Path(str(snap) + ".sig")
+        sig_ok, backend = verify_ed25519_signature(snap, sig_path, pubkey_pem_path, prefer_openssl=prefer_openssl)
+        if not sig_ok:
+            errors.append(f"{snap.name}: signature failed ({backend})")
+        else:
+            verified += 1
+        prev_sha = cur_sha
+
+    return {
+        "ok": len(errors) == 0 and verified == len(snapshot_paths),
+        "checked": len(snapshot_paths),
+        "verified_signatures": verified,
+        "errors": errors,
+    }
+
+
+def render_status_md(
+    latest_data: Dict,
+    sig_status: str = "UNSIGNED (Day 1 pre-v0.4)",
+    pubkey_rel: str = "tools/seismograph/public_key.pem",
+    history_dir: Optional[Path] = None,
+    active_models: Optional[Sequence[str]] = None,
+) -> str:
+    """Render compact human-readable STATUS.md from latest.json, preserving active models from history/
+    and moving retired models into a 1-line archive note below the table.
+    """
+    date_utc = latest_data.get("date_utc") or "unknown"
+    gen_at = latest_data.get("generated_at_utc") or "unknown"
+    prev_sha = latest_data.get("prev_run_sha256")
+    prev_short = f"`{prev_sha[:12]}...`" if isinstance(prev_sha, str) and prev_sha else "`null` (genesis)"
+
+    # Merge historical snapshots first so partial --tier runs never wipe out other active models
+    merged_models: Dict[str, Tuple[Dict, str]] = {}
+    if history_dir and history_dir.is_dir():
+        for snap_path in sorted(history_dir.glob("*.json")):
+            try:
+                snap = json.loads(snap_path.read_text(encoding="utf-8"))
+                snap_date = snap.get("date_utc") or snap_path.stem
+                for mid, mdata in (snap.get("models") or {}).items():
+                    merged_models[mid] = (mdata, snap_date)
+            except Exception:
+                continue
+    for mid, mdata in (latest_data.get("models") or {}).items():
+        merged_models[mid] = (mdata, date_utc)
+
+    active_set = set(active_models) if active_models is not None else None
+    table_items: List[Tuple[str, Dict, str]] = []
+    archived_items: List[Tuple[str, Dict, str]] = []
+    for mid, (mdata, m_date) in merged_models.items():
+        if active_set is not None and mid not in active_set:
+            archived_items.append((mid, mdata, m_date))
+        else:
+            table_items.append((mid, mdata, m_date))
+
+    lines = [
+        "# Seismograph LLM — Live Status",
+        "",
+        f"- **Date UTC:** `{date_utc}` (generated `{gen_at}`)",
+        f"- **Total calls / cost:** `{latest_data.get('total_calls')}` calls · `${float(latest_data.get('total_cost_usd') or 0):.6f}`",
+        f"- **Chain anchor (`prev_run_sha256`):** {prev_short}",
+        f"- **Ed25519 Signature:** `{sig_status}`",
+        "",
+        "| Model | Provider | Status | `VERDICT: OK` | Traps Caught | Control FA | `system_fingerprint=null` | Cost ($) | Date UTC |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for model_id, m, m_date in table_items:
+        n = int(m.get("n") or 0)
+        unobs = int(m.get("unobserved_count") or 0)
+        obs_n = max(0, n - unobs)
+        prov = m.get("expected_provider") or "N/A"
+        status = m.get("status") or "UNKNOWN"
+        v_ok = m.get("verdict_ok_count")
+        v_ok_str = f"{v_ok}/{obs_n} ({v_ok / obs_n * 100:.1f}%)" if v_ok is not None and obs_n > 0 else "N/A"
+        trap_r = m.get("trap_catch_rate")
+        trap_str = f"{trap_r * 100:.1f}%" if trap_r is not None else "N/A"
+        fa_r = m.get("control_false_alarm_rate")
+        fa_str = f"{fa_r * 100:.1f}%" if fa_r is not None else "N/A"
+        fp_null = m.get("system_fingerprint_null_count")
+        fp_str = f"{fp_null}/{n}" if fp_null is not None else "N/A"
+        cost_str = f"${float(m.get('total_cost_usd') or 0):.5f}"
+        lines.append(
+            f"| `{model_id}` | {prov} | `{status}` | {v_ok_str} | {trap_str} | {fa_str} | {fp_str} | {cost_str} | `{m_date}` |"
+        )
+
+    if archived_items:
+        arch_parts = [
+            f"`{mid}` (last run `{m_date}`, `{m.get('status')}`)"
+            for mid, m, m_date in archived_items
+        ]
+        lines.extend(["", f"> Archived models (historical): {', '.join(arch_parts)}."])
+
+    lines.extend([
+        "",
+        "## Verify Ed25519 Signature Locally (Zero Python Deps)",
+        "",
+        "```bash",
+        f"openssl pkeyutl -verify -pubin -inkey {pubkey_rel} -rawin -in tools/seismograph/latest.json -sigfile tools/seismograph/latest.json.sig",
+        "```",
+        "",
+    ])
+    return "\n".join(lines)
 
 
 def _load_counts_map(path: str) -> Dict[str, Dict[str, int]]:
@@ -241,27 +448,56 @@ def _load_counts_map(path: str) -> Dict[str, Dict[str, int]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Export public latest.json from a Seismograph summary.json.")
-    parser.add_argument("--summary", required=True, help="Path to run summary.json")
-    parser.add_argument("--out", required=True, help="Output path for latest.json")
+    parser = argparse.ArgumentParser(description="Export public latest.json, sign Ed25519 chain, and render STATUS.md.")
+    parser.add_argument("--summary", default=None, help="Path to run summary.json")
+    parser.add_argument("--out", default=None, help="Output path for latest.json")
     parser.add_argument("--baseline", default=None, help="Optional JSON file with per-model {n, k} baseline")
     parser.add_argument("--confirm", default=None, help="Optional JSON file with per-model {n, k} confirmation batch")
+    parser.add_argument("--prev-latest", default=None, help="Optional previous latest.json for prev_run_sha256 anchor")
+    parser.add_argument("--sign", action="store_true", help="Write detached Ed25519 signature (<out>.sig) using .env key")
+    parser.add_argument("--status-md", default=None, help="Optional output path for rendered STATUS.md")
+    parser.add_argument("--history-dir", default=str(Path(__file__).resolve().parent / "history"), help="Directory of compact YYYY-MM-DD.json snapshots")
+    parser.add_argument("--verify-chain", nargs="+", default=None, help="Verify ordered list of snapshot JSON files")
+    parser.add_argument("--pubkey", default=str(Path(__file__).resolve().parent / "public_key.pem"), help="Path to Ed25519 public_key.pem")
     parser.add_argument("--generated-at-utc", default=None, help="Optional fixed UTC ISO timestamp")
     args = parser.parse_args()
+
+    if args.verify_chain:
+        res = verify_chain([Path(p) for p in args.verify_chain], Path(args.pubkey))
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+
+    if not args.summary or not args.out:
+        parser.error("--summary and --out are required unless --verify-chain is used")
 
     summary_data = json.loads(Path(args.summary).read_text(encoding="utf-8"))
     baseline_map = _load_counts_map(args.baseline) if args.baseline else None
     confirm_map = _load_counts_map(args.confirm) if args.confirm else None
+    prev_sha = hashlib.sha256(Path(args.prev_latest).read_bytes()).hexdigest() if args.prev_latest else None
+
     latest = export_latest_from_summary(
         summary_data,
         baseline_by_model=baseline_map,
         confirm_by_model=confirm_map,
         generated_at_utc=args.generated_at_utc,
+        prev_run_sha256=prev_sha,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(latest, indent=2) + "\n", encoding="utf-8")
-    print(f"EXPORTED: {out_path.name} ({len(latest['models'])} models)")
+
+    sig_status = "UNSIGNED"
+    if args.sign:
+        sig_path = Path(str(out_path) + ".sig")
+        sign_file_ed25519(out_path, sig_path)
+        ok, backend = verify_ed25519_signature(out_path, sig_path, Path(args.pubkey))
+        sig_status = f"VERIFIED ({backend})" if ok else f"FAILED ({backend})"
+
+    if args.status_md:
+        hist_p = Path(args.history_dir) if args.history_dir else None
+        Path(args.status_md).write_text(render_status_md(latest, sig_status=sig_status, history_dir=hist_p), encoding="utf-8")
+
+    print(f"EXPORTED: {out_path.name} ({len(latest['models'])} models, sig={sig_status})")
     return 0
 
 

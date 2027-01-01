@@ -13,8 +13,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from evaluator import evaluate_summary, token_present_in_text
 from generator import generate_batch
-from runner import PINNED_MODELS, BudgetGuard, _load_openrouter_key, compute_call_cost
-from stats_engine import evaluate_model_drift, export_latest_from_summary
+from runner import (
+    ALL_PINNED_MODELS,
+    DAILY_MODELS,
+    GOOGLE_MODELS,
+    PINNED_MODELS,
+    BudgetGuard,
+    _build_openrouter_payload,
+    _load_openrouter_key,
+    compute_call_cost,
+    exceeds_single_call_price_guard,
+)
+from stats_engine import (
+    evaluate_model_drift,
+    export_latest_from_summary,
+    render_status_md,
+    sign_file_ed25519,
+    verify_chain,
+    verify_ed25519_signature,
+)
 
 
 def run_all_tests() -> None:
@@ -64,7 +81,7 @@ def run_all_tests() -> None:
     passed += 1
 
     # 4. Fallback cost estimator (+20% margin when api_cost is None/0)
-    c_fb, src = compute_call_cost(None, 3000, 400, PINNED_MODELS[2])
+    c_fb, src = compute_call_cost(None, 3000, 400, GOOGLE_MODELS[0])
     assert src == "fallback_estimated" and c_fb == round((3000 * 0.75e-6 + 400 * 3.75e-6) * 1.20, 8)
     passed += 1
 
@@ -223,7 +240,117 @@ def run_all_tests() -> None:
         assert cli_latest["models"]["openai/gpt-6-luna"]["status"] == "DRIFT_CONFIRMED"
     passed += 1
 
-    print(f"RELEASE_TESTS_PASSED: {passed}/10")
+    # 11. v0.4: 6-lab config (--tier daily / google / all) + Google flex max_price payload + >1.5x single-call price guard
+    assert len(DAILY_MODELS) == 5 and len(GOOGLE_MODELS) == 1 and len(ALL_PINNED_MODELS) == 6
+    assert GOOGLE_MODELS[0]["model"] == "google/gemini-helium"
+    assert all(m["model"] != "google/gemini-3.8-flash" for m in ALL_PINNED_MODELS)
+
+    g_payload = _build_openrouter_payload(GOOGLE_MODELS[0], all_tasks[0])
+    assert g_payload["provider"]["order"] == ["Google AI Studio"]
+    assert g_payload["provider"]["allow_fallbacks"] is False
+    assert g_payload["provider"]["max_price"] == {"prompt": 0.85, "completion": 4.00}
+    assert g_payload["provider"]["sort"] == "price"
+    assert exceeds_single_call_price_guard(GOOGLE_MODELS[0], 0.0039) is False
+    assert exceeds_single_call_price_guard(GOOGLE_MODELS[0], 0.0078) is True
+
+    with tempfile.TemporaryDirectory() as td:
+        for tier, exp_calls in (("daily", 160), ("google", 32), ("all", 192)):
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "runner.py"),
+                    "--tier", tier,
+                    "--dry-run",
+                    "--out-dir", td,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            j = json.loads(r.stdout)
+            assert j["network_calls"] == 0 and j["tasks_per_model"] == 32 and j["total_calls_planned"] == exp_calls
+    passed += 1
+
+    # 12. v0.4: Ed25519 chain sign + verify_chain (cryptography + openssl) + 1-byte tamper detection + STATUS.md
+    import base64
+    import hashlib
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        priv = Ed25519PrivateKey.generate()
+        seed_b64 = base64.b64encode(
+            priv.private_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PrivateFormat.Raw,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        pub_pem = td_p / "pub.pem"
+        pub_pem.write_bytes(
+            priv.public_key().public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+
+        d1_path = td_p / "day1.json"
+        d2_path = td_p / "day2.json"
+        d1_obj = export_latest_from_summary(fixture_sum, generated_at_utc="2027-01-01T07:00:00Z", prev_run_sha256=None)
+        d1_path.write_text(json.dumps(d1_obj, indent=2) + "\n", encoding="utf-8")
+        sign_file_ed25519(d1_path, Path(str(d1_path) + ".sig"), private_key_b64=seed_b64)
+
+        d1_sha = hashlib.sha256(d1_path.read_bytes()).hexdigest()
+        d2_obj = export_latest_from_summary(fixture_sum, generated_at_utc="2027-01-02T07:00:00Z", prev_run_sha256=d1_sha)
+        d2_path.write_text(json.dumps(d2_obj, indent=2) + "\n", encoding="utf-8")
+        sign_file_ed25519(d2_path, Path(str(d2_path) + ".sig"), private_key_b64=seed_b64)
+
+        # Verify via cryptography AND via openssl CLI
+        ch_crypto = verify_chain([d1_path, d2_path], pub_pem, prefer_openssl=False)
+        assert ch_crypto["ok"] is True and ch_crypto["verified_signatures"] == 2
+        ch_openssl = verify_chain([d1_path, d2_path], pub_pem, prefer_openssl=True)
+        assert ch_openssl["ok"] is True and ch_openssl["verified_signatures"] == 2
+
+        # 1-byte tamper in day2.json MUST fail signature verification
+        raw_d2 = d2_path.read_bytes()
+        d2_path.write_bytes(raw_d2.replace(b"2027-01-02", b"2027-01-03", 1))
+        ch_tamper = verify_chain([d1_path, d2_path], pub_pem, prefer_openssl=False)
+        assert ch_tamper["ok"] is False and ch_tamper["verified_signatures"] == 1
+
+        # render_status_md check: partial-tier history merge + retired model archive filter
+        hist_dir = td_p / "history"
+        hist_dir.mkdir()
+        (hist_dir / "2027-01-01.json").write_text(json.dumps(d1_obj, indent=2) + "\n", encoding="utf-8")
+        partial_sum = {
+            "date_utc": "2027-01-02",
+            "batch_prereg_sha256": "abc999",
+            "total_calls": 64,
+            "total_cost_usd": 0.03,
+            "per_model": {
+                "deepseek/deepseek-v4.1-flash-1214": {
+                    "expected_provider": "DeepSeek",
+                    "calls": 32, "unobserved": 0, "provider_mismatch": 0,
+                    "verdict_ok_count": 8, "system_fingerprint_null_count": 32,
+                    "traps_caught": 24, "traps_observed": 24, "traps_total": 24,
+                    "control_false_alarms": 0, "controls_observed": 8, "controls_total": 8,
+                    "avg_token_survival": 1.0, "cost_usd": 0.02112,
+                }
+            },
+        }
+        d2_partial = export_latest_from_summary(partial_sum, generated_at_utc="2027-01-02T07:00:00Z", prev_run_sha256=d1_sha)
+        active_ids = [m["model"] for m in ALL_PINNED_MODELS]
+        md = render_status_md(d2_partial, sig_status="VERIFIED (openssl)", history_dir=hist_dir, active_models=active_ids)
+        assert "VERIFIED (openssl)" in md and "openssl pkeyutl -verify" in md
+        assert "deepseek/deepseek-v4.1-flash-1214" in md and "`2027-01-02`" in md
+        assert "openai/gpt-6-luna" in md and "anthropic/claude-haiku-5.5" in md and "`2027-01-01`" in md
+        # Retired google/gemini-3.8-flash must NOT be in main table, only in 1-line archive note
+        table_part, _, archive_part = md.partition("> Archived models (historical):")
+        assert "google/gemini-3.8-flash" not in table_part
+        assert "google/gemini-3.8-flash" in archive_part
+    passed += 1
+
+    print(f"RELEASE_TESTS_PASSED: {passed}/12")
     print(f"INVARIANTS: 100/100 passed, avg_lines={avg_lines:.1f}, svc_short_hits=0")
     print(f"THREAD_SAFE_BUDGET_GUARD: PASS (5/12 reserved, spent=${guard.spent_usd:.2f} <= $0.10, tripped={guard.tripped})")
     print(f"BASELINE_ONLY_VS_DEGRADED: PASS (baseline_only={st_base_only['status']}, deg_unobs={st_base_deg1['status']}, deg_prov={st_base_deg2['status']})")

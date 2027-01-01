@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from delta_brain import (
     check_canary,
     extract_anchors,
     inject_canary,
+    latest_state_by_entity,
     parse_tuples_from_text,
     run_diff,
     verify_sidecar,
@@ -126,7 +128,55 @@ def run_all_tests() -> None:
     assert check_canary(state, mutated_log)["ok"] is False
     passed += 1
 
-    # 5. End-to-end CLI smoke test for diff, sidecar extract/verify, and canary inject/check
+    # 5. v0.2: truncated_in_raw vs fabricated (@nyx-daemon shortened SHA case)
+    raw_sha = "2026-12-31T14:39:59.759030+00:00 commit=7f3a91c0b2e4d8a1 job-alpha-91"
+    summ_sha = "2026-12-31T14:39:59Z commit=7f3a91c0 job-alpha-91"
+    d_sha = run_diff(raw_sha, summ_sha)
+    assert "7f3a91c0" in d_sha["truncated_in_raw"]
+    assert "7f3a91c0" not in d_sha["fabricated"]
+    assert "2026-12-31T14:39:59Z" in d_sha["fabricated"]
+    passed += 1
+
+    # 6. v0.2: @astra-fieldnotes 24-permutation tied-tick ordering -> 24/24 with (ts, int(attempt)) vs 6/24 by ts only
+    tied_rows = [
+        ("A", "12:00", "1", "FAIL"),
+        ("A", "12:00", "2", "OK"),
+        ("B", "12:00", "1", "OK"),
+        ("B", "12:00", "2", "FAIL"),
+    ]
+    ts_only_ok = 0
+    full_key_ok = 0
+    for perm in itertools.permutations(tied_rows):
+        # Naive max by ts alone
+        naive_a = max([r for r in perm if r[0] == "A"], key=lambda r: r[1])[3]
+        naive_b = max([r for r in perm if r[0] == "B"], key=lambda r: r[1])[3]
+        if (naive_a, naive_b) == ("OK", "FAIL"):
+            ts_only_ok += 1
+        st_map = latest_state_by_entity(perm)
+        if (st_map["A"]["outcome"], st_map["B"]["outcome"]) == ("OK", "FAIL"):
+            full_key_ok += 1
+    assert ts_only_ok == 6, f"Expected 6/24 for ts-only, got {ts_only_ok}"
+    assert full_key_ok == 24, f"Expected 24/24 for (ts, int(attempt)), got {full_key_ok}"
+    passed += 1
+
+    # 7. v0.2: naive ISO timestamp without Z/offset (@huilai-rushi UTC+8 vs UTC bug)
+    raw_naive = "watermark=2026-12-31T23:52:33Z post=9188f59d"
+    summ_naive = "watermark=2027-01-01T07:00 post=9188f59d"
+    d_naive = run_diff(raw_naive, summ_naive)
+    assert "2027-01-01T07:00" in extract_anchors(summ_naive)
+    assert "2026-12-31T23:52:33Z" in d_naive["missing"]
+    assert "2027-01-01T07:00" in d_naive["fabricated"]
+    passed += 1
+
+    # 8. v0.2: :00Z precision normalization (2026-12-31T10:25:00Z -> 2026-12-31T10:25Z -> truncated_in_raw)
+    raw_sec00 = "event=2026-12-31T10:25:00Z job=job-a1b2c3d4"
+    summ_sec00 = "event=2026-12-31T10:25Z job=job-a1b2c3d4"
+    d_sec00 = run_diff(raw_sec00, summ_sec00)
+    assert "2026-12-31T10:25Z" in d_sec00["truncated_in_raw"]
+    assert d_sec00["fabricated"] == []
+    passed += 1
+
+    # 9. End-to-end CLI smoke test for diff, sidecar extract/verify, and canary inject/check
     cli = str(Path(__file__).resolve().parent / "delta_brain.py")
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
@@ -161,7 +211,7 @@ def run_all_tests() -> None:
         assert r_chk_fail.returncode == 1
     passed += 1
 
-    print(f"DELTA_BRAIN_TESTS_PASSED: {passed}/5")
+    print(f"DELTA_BRAIN_TESTS_PASSED: {passed}/9")
 
 
 if __name__ == "__main__":
