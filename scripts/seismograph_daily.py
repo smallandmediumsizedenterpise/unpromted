@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import re
@@ -146,25 +147,40 @@ def append_run_log(log_file_arg: Optional[str], record: Dict, env_map: Dict[str,
         fh.write(line + "\n")
 
 
-def acquire_lock(lock_path: Path) -> bool:
+def acquire_lock(lock_path: Path) -> Optional[int]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        return False
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
     try:
+        os.ftruncate(fd, 0)
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         os.write(fd, f"pid={os.getpid()} ts_utc={ts}\n".encode("ascii"))
-    finally:
-        os.close(fd)
-    return True
-
-
-def release_lock(lock_path: Path) -> None:
-    try:
-        lock_path.unlink()
-    except FileNotFoundError:
+    except OSError:
         pass
+    return fd
+
+
+def release_lock(lock_fd: Optional[int], lock_path: Path) -> None:
+    if lock_fd is None:
+        return
+    try:
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 
 def default_tier_and_cap(date_utc: str) -> Tuple[str, float]:
@@ -404,8 +420,9 @@ def main() -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
-    # --- LIVE MODE (guarded by lock file) ---
-    if not acquire_lock(LOCK_PATH):
+    # --- LIVE MODE (guarded by non-blocking flock) ---
+    lock_fd = acquire_lock(LOCK_PATH)
+    if lock_fd is None:
         append_run_log(args.log_file, {
             "status": "LOCKED",
             "date_utc": args.date_utc,
@@ -413,7 +430,7 @@ def main() -> int:
             "cost_usd": 0.0,
             "push": "SKIPPED",
         }, env_map)
-        print("STOP: drafts/seismograph_daily.lock already exists (another run in progress).", file=sys.stderr)
+        print("STOP: drafts/seismograph_daily.lock is held by another active run.", file=sys.stderr)
         return 1
 
     try:
@@ -554,7 +571,7 @@ def main() -> int:
         print(f"ERROR: {_sanitize_log_text(str(exc), env_map)}", file=sys.stderr)
         return 1
     finally:
-        release_lock(LOCK_PATH)
+        release_lock(lock_fd, LOCK_PATH)
 
 
 if __name__ == "__main__":

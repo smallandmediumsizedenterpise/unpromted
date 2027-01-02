@@ -30,6 +30,7 @@ from runner import (
 from stats_engine import (
     evaluate_model_drift,
     export_latest_from_summary,
+    fisher_exact_one_sided_ge,
     render_status_md,
     sign_file_ed25519,
     verify_chain,
@@ -604,7 +605,18 @@ def run_all_tests() -> None:
         assert ok_c is True and ok_o is True
     passed += 1
 
-    print(f"RELEASE_TESTS_PASSED: {passed}/16")
+    # 17. Hotfix: exact Fisher denominator C(total_n, total_k) + STATUS.md omits noisy system_fingerprint=null column
+    assert fisher_exact_one_sided_ge(0, 20, 0, 20) == 1.0
+    assert abs(fisher_exact_one_sided_ge(1, 20, 0, 20) - 0.5) < 1e-12
+    # Exact C(20, 6) / C(40, 6) = 38760 / 3838380 = 34 / 3367 = 0.010098010098...
+    assert abs(fisher_exact_one_sided_ge(6, 20, 0, 20) - (34 / 3367)) < 1e-12
+    assert evaluate_model_drift(0, 20, 1, 20)["status"] == "STABLE"
+    assert evaluate_model_drift(0, 20, 6, 20)["status"] == "STABLE"
+    assert evaluate_model_drift(0, 20, 7, 20)["status"] == "CONFIRM_REQUIRED"
+    assert "system_fingerprint=null" not in md_sp
+    passed += 1
+
+    print(f"RELEASE_TESTS_PASSED: {passed}/17")
     print(f"INVARIANTS: 100/100 passed, avg_lines={avg_lines:.1f}, svc_short_hits=0")
     print(f"THREAD_SAFE_BUDGET_GUARD: PASS (5/12 reserved, spent=${guard.spent_usd:.2f} <= $0.10, tripped={guard.tripped})")
     print(f"BASELINE_ONLY_VS_DEGRADED: PASS (baseline_only={st_base_only['status']}, deg_unobs={st_base_deg1['status']}, deg_prov={st_base_deg2['status']})")

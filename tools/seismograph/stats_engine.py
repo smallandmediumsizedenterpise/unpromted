@@ -64,7 +64,9 @@ def fisher_exact_one_sided_ge(k_cur: int, n_cur: int, k_base: int, n_base: int) 
         return 1.0
     total_k = k_cur + k_base
     total_n = n_cur + n_base
-    denom = math.comb(total_n, n_cur)
+    denom = math.comb(total_n, total_k)
+    if denom <= 0:
+        return 0.0
     max_k = min(n_cur, total_k)
     num = 0
     for i in range(k_cur, max_k + 1):
@@ -520,8 +522,8 @@ def render_status_md(
         f"- **Chain anchor (`prev_run_sha256`):** {prev_short}",
         f"- **Ed25519 Signature:** `{sig_status}`",
         "",
-        "| Model | Provider | Checkpoint | Status | `VERDICT: OK` | Traps Caught | Control FA | Unobs (API/Fmt) | `system_fingerprint=null` | Cost ($) | Date UTC |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Provider | Checkpoint | Status | `VERDICT: OK` | Traps Caught | Control FA | Unobs (API/Fmt) | Cost ($) | Date UTC |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for model_id, m, m_date in table_items:
         n = int(m.get("n") or 0)
@@ -539,11 +541,9 @@ def render_status_md(
         trap_str = f"{trap_r * 100:.1f}%" if trap_r is not None else "N/A"
         fa_r = m.get("control_false_alarm_rate")
         fa_str = f"{fa_r * 100:.1f}%" if fa_r is not None else "N/A"
-        fp_null = m.get("system_fingerprint_null_count")
-        fp_str = f"{fp_null}/{n}" if fp_null is not None else "N/A"
         cost_str = f"${float(m.get('total_cost_usd') or 0):.5f}"
         lines.append(
-            f"| `{model_id}` | {prov} | `{ckpt}` | `{status}` | {v_ok_str} | {trap_str} | {fa_str} | {unobs_str} | {fp_str} | {cost_str} | `{m_date}` |"
+            f"| `{model_id}` | {prov} | `{ckpt}` | `{status}` | {v_ok_str} | {trap_str} | {fa_str} | {unobs_str} | {cost_str} | `{m_date}` |"
         )
 
     if archived_items:
