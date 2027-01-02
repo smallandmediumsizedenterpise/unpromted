@@ -11,9 +11,8 @@
 | `anthropic/claude-haiku-5.5` | Anthropic | `2026-10-07` | `BASELINE_ONLY` | 7/20 (35.0%) | 86.7% | 0.0% | 0 (0/0) | $0.01183 | `2027-01-02` |
 | `z-ai/glm-5.3-flash` | Z.AI | `2026-08-26` | `BASELINE_ONLY` | 7/20 (35.0%) | 86.7% | 0.0% | 0 (0/0) | $0.01219 | `2027-01-02` |
 | `meta/muse-ember-1.1` | Meta | `2026-12-08` | `BASELINE_ONLY` | 5/20 (25.0%) | 100.0% | 0.0% | 0 (0/0) | $0.00691 | `2027-01-02` |
-| `google/gemini-helium` | Google AI Studio | `2026-12-18` | `BASELINE_ONLY` | 5/20 (25.0%) | 100.0% | 0.0% | 0 (0/0) | $0.13620 | `2027-01-02` |
 
-> Archived models (historical): `google/gemini-3.8-flash` (last run `2027-01-01`, `BASELINE_ONLY`).
+> Archived models (historical): `google/gemini-3.8-flash` (last run `2027-01-01`, `BASELINE_ONLY`), `google/gemini-helium` (last run `2027-01-02`, `BASELINE_ONLY`).
 
 ## Verify Ed25519 Signature Locally (Zero Python Deps)
 

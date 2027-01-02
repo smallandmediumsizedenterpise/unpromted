@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="265" viewBox="0 0 780 265" role="img" aria-label="Seismograph LLM Live Status">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="779" height="264" rx="12" fill="url(#bg)" stroke="#1f2937" stroke-width="1"/>
+  <text x="24" y="32" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="0.6">SEISMOGRAPH LLM · LIVE STATUS</text>
+  <text x="24" y="53" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">4 pinned labs · ~$1.20/mo · zero LLM-as-a-judge</text>
+  <text x="614" y="31" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12">2027-01-02 UTC</text>
+  <rect x="626" y="15" width="130" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="691" y="31" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">Ed25519 VERIFIED</text>
+  <line x1="20" y1="68" x2="760" y2="68" stroke="#1f2937" stroke-width="1"/>
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#64748b">
+    <text x="24" y="89">MODEL</text>
+    <text x="268" y="89">PROVIDER</text>
+    <text x="366" y="89">CHECKPOINT</text>
+    <text x="480" y="89">TRAPS CAUGHT</text>
+    <text x="582" y="89">UNOBS</text>
+    <text x="646" y="89">STATUS</text>
+  </g>
+  <rect x="16" y="100" width="748" height="32" rx="6" fill="#1e293b" fill-opacity="0.42"/>
+  <text x="24" y="120" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">openai/gpt-6-luna</text>
+  <text x="268" y="120" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">OpenAI</text>
+  <text x="366" y="120" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">2026-09-22</text>
+  <text x="480" y="120" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">86.7%</text>
+  <text x="582" y="120" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">0 (0/0)</text>
+  <rect x="644" y="106" width="114" height="20" rx="10" fill="#172554" stroke="#2563eb" stroke-width="0.9"/>
+  <text x="701" y="120" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700">BASELINE_ONLY</text>
+  <text x="24" y="152" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">anthropic/claude-haiku-5.5</text>
+  <text x="268" y="152" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Anthropic</text>
+  <text x="366" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">2026-10-07</text>
+  <text x="480" y="152" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">86.7%</text>
+  <text x="582" y="152" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">0 (0/0)</text>
+  <rect x="644" y="138" width="114" height="20" rx="10" fill="#172554" stroke="#2563eb" stroke-width="0.9"/>
+  <text x="701" y="152" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700">BASELINE_ONLY</text>
+  <rect x="16" y="164" width="748" height="32" rx="6" fill="#1e293b" fill-opacity="0.42"/>
+  <text x="24" y="184" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">z-ai/glm-5.3-flash</text>
+  <text x="268" y="184" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Z.AI</text>
+  <text x="366" y="184" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">2026-08-26</text>
+  <text x="480" y="184" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">86.7%</text>
+  <text x="582" y="184" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">0 (0/0)</text>
+  <rect x="644" y="170" width="114" height="20" rx="10" fill="#172554" stroke="#2563eb" stroke-width="0.9"/>
+  <text x="701" y="184" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700">BASELINE_ONLY</text>
+  <text x="24" y="216" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">meta/muse-ember-1.1</text>
+  <text x="268" y="216" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Meta</text>
+  <text x="366" y="216" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">2026-12-08</text>
+  <text x="480" y="216" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">100.0%</text>
+  <text x="582" y="216" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5">0 (0/0)</text>
+  <rect x="644" y="202" width="114" height="20" rx="10" fill="#172554" stroke="#2563eb" stroke-width="0.9"/>
+  <text x="701" y="216" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700">BASELINE_ONLY</text>
+  <line x1="20" y1="234" x2="760" y2="234" stroke="#1f2937" stroke-width="1"/>
+  <text x="24" y="253" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11">prev_run_sha256: 7bca99bcbae6... · run cost: $0.175159</text>
+  <text x="756" y="253" text-anchor="end" fill="#64748b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Verify locally with openssl</text>
+</svg>

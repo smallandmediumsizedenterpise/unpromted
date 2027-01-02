@@ -28,10 +28,12 @@ from runner import (
     exceeds_single_call_price_guard,
 )
 from stats_engine import (
+    DEFAULT_ACTIVE_MODELS,
     evaluate_model_drift,
     export_latest_from_summary,
     fisher_exact_one_sided_ge,
     render_status_md,
+    render_status_svg,
     sign_file_ed25519,
     verify_chain,
     verify_ed25519_signature,
@@ -616,7 +618,39 @@ def run_all_tests() -> None:
     assert "system_fingerprint=null" not in md_sp
     passed += 1
 
-    print(f"RELEASE_TESTS_PASSED: {passed}/17")
+    # 18. 4-lab autopilot (archive google/gemini-helium) + valid zero-dep status.svg XML
+    import xml.etree.ElementTree as ET
+
+    assert len(DEFAULT_ACTIVE_MODELS) == 4
+    assert "google/gemini-helium" not in DEFAULT_ACTIVE_MODELS
+    svg_fixture = {
+        "date_utc": "2027-01-02",
+        "generated_at_utc": "2027-01-02T06:02:34Z",
+        "prev_run_sha256": "7bca99bcbae6266f4c0100cfc88effdf4567932e227ff587819088fa09c1167c",
+        "total_calls": 100,
+        "total_cost_usd": 0.175159,
+        "models": {
+            "openai/gpt-6-luna": {"expected_provider": "OpenAI", "canonical_slug": "openai/gpt-6-luna-20260922", "status": "STABLE", "n": 20, "unobserved_count": 0, "api_error_count": 0, "format_drift_count": 0, "trap_catch_rate": 0.8667, "control_false_alarm_rate": 0.0, "verdict_ok_count": 7, "total_cost_usd": 0.00802},
+            "anthropic/claude-haiku-5.5": {"expected_provider": "Anthropic", "canonical_slug": "anthropic/claude-haiku-5.5-20261007", "status": "BASELINE_ONLY", "n": 20, "unobserved_count": 0, "api_error_count": 0, "format_drift_count": 0, "trap_catch_rate": 0.8667, "control_false_alarm_rate": 0.0, "verdict_ok_count": 7, "total_cost_usd": 0.01183},
+            "z-ai/glm-5.3-flash": {"expected_provider": "Z.AI", "canonical_slug": "z-ai/glm-5.3-flash-20260826", "status": "BASELINE_ONLY", "n": 20, "unobserved_count": 0, "api_error_count": 0, "format_drift_count": 0, "trap_catch_rate": 0.8667, "control_false_alarm_rate": 0.0, "verdict_ok_count": 7, "total_cost_usd": 0.01219},
+            "meta/muse-ember-1.1": {"expected_provider": "Meta", "canonical_slug": "meta/muse-ember-1.1-20261208", "status": "BASELINE_ONLY", "n": 20, "unobserved_count": 0, "api_error_count": 0, "format_drift_count": 0, "trap_catch_rate": 1.0, "control_false_alarm_rate": 0.0, "verdict_ok_count": 5, "total_cost_usd": 0.00691},
+            "google/gemini-helium": {"expected_provider": "Google AI Studio", "canonical_slug": "google/gemini-helium-20261218", "status": "BASELINE_ONLY", "n": 20, "unobserved_count": 0, "api_error_count": 0, "format_drift_count": 0, "trap_catch_rate": 1.0, "control_false_alarm_rate": 0.0, "verdict_ok_count": 5, "total_cost_usd": 0.13620},
+        },
+    }
+    md_4lab = render_status_md(svg_fixture, sig_status="VERIFIED (cryptography)", active_models=DEFAULT_ACTIVE_MODELS)
+    t4_part, _, a4_part = md_4lab.partition("> Archived models (historical):")
+    assert "google/gemini-helium" not in t4_part and "google/gemini-helium" in a4_part
+
+    svg_xml = render_status_svg(svg_fixture, sig_status="VERIFIED (cryptography)", active_models=DEFAULT_ACTIVE_MODELS)
+    root = ET.fromstring(svg_xml)
+    assert root.tag.endswith("svg")
+    for mid in DEFAULT_ACTIVE_MODELS:
+        assert mid in svg_xml, f"Missing active model {mid} in status.svg"
+    assert "google/gemini-helium" not in svg_xml
+    assert "Ed25519 VERIFIED" in svg_xml and "4 pinned labs" in svg_xml
+    passed += 1
+
+    print(f"RELEASE_TESTS_PASSED: {passed}/18")
     print(f"INVARIANTS: 100/100 passed, avg_lines={avg_lines:.1f}, svc_short_hits=0")
     print(f"THREAD_SAFE_BUDGET_GUARD: PASS (5/12 reserved, spent=${guard.spent_usd:.2f} <= $0.10, tripped={guard.tripped})")
     print(f"BASELINE_ONLY_VS_DEGRADED: PASS (baseline_only={st_base_only['status']}, deg_unobs={st_base_deg1['status']}, deg_prov={st_base_deg2['status']})")

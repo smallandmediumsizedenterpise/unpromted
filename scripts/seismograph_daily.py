@@ -4,15 +4,15 @@
 Workflow (live mode):
   1. Resolve UTC date (YYYY-MM-DD) and refuse to overwrite an existing
      tools/seismograph/history/<YYYY-MM-DD>.json unless --force is passed.
-  2. Auto-select tier by UTC weekday (Saturday -> all @ $0.25, Sun-Fri -> daily @ $0.08),
-     overridable via --tier and --max-usd.
+  2. Default to --tier daily @ $0.08 across all 7 days of the week (4 labs x 20 tasks = 80 calls),
+     overridable explicitly via --tier all|google and --max-usd.
   3. Find the latest prior snapshot in tools/seismograph/history/ as --prev-latest.
   4. Run tools/seismograph/runner.py into runs/run_<date_utc>/.
   5. Export tools/seismograph/latest.json with real <=7-day window_7d aggregation,
      sign Ed25519 (latest.json.sig), copy pair to history/<date_utc>.json + .sig,
-     and render tools/seismograph/STATUS.md (5 active models).
+     and render tools/seismograph/STATUS.md + status.svg (4 active models).
   6. Verify full Ed25519 hash chain (verify_chain + openssl) and run leak check.
-  7. Optional --push (OFF by default): fail-closed publish of 5 whitelisted data
+  7. Optional --push (OFF by default): fail-closed publish of 6 whitelisted data
      files via GitHub Git Data REST API (never local git push).
 """
 
@@ -184,8 +184,8 @@ def release_lock(lock_fd: Optional[int], lock_path: Path) -> None:
 
 
 def default_tier_and_cap(date_utc: str) -> Tuple[str, float]:
-    if date.fromisoformat(date_utc).weekday() == 5:
-        return "all", 0.25
+    # Validate ISO date format; default autopilot runs 4 daily labs every day (~$1.20/mo).
+    date.fromisoformat(date_utc)
     return "daily", 0.08
 
 
@@ -252,11 +252,12 @@ def push_via_github_rest(
         "tools/seismograph/latest.json",
         "tools/seismograph/latest.json.sig",
         "tools/seismograph/STATUS.md",
+        "tools/seismograph/status.svg",
         f"tools/seismograph/history/{date_utc}.json",
         f"tools/seismograph/history/{date_utc}.json.sig",
     }
-    if set(rel_paths) != expected_whitelist or len(rel_paths) != 5:
-        raise ValueError("Refusing push: rel_paths does not match the 5 whitelisted data files")
+    if set(rel_paths) != expected_whitelist or len(rel_paths) != 6:
+        raise ValueError("Refusing push: rel_paths does not match the 6 whitelisted data files")
     for rel in rel_paths:
         if not (REPO_ROOT / rel).is_file():
             raise FileNotFoundError(f"Refusing push: missing whitelisted file {rel}")
@@ -299,14 +300,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="One-button daily Seismograph LLM orchestrator.")
     parser.add_argument("--date-utc", "--date", dest="date_utc", default=datetime.now(timezone.utc).strftime("%Y-%m-%d"), help="Target UTC date (YYYY-MM-DD)")
     parser.add_argument("--until-date", default=None, help="Hard lease end date UTC (YYYY-MM-DD); exit 0 with LEASE_EXPIRED if date_utc > until_date")
-    parser.add_argument("--tier", choices=("daily", "google", "all"), default=None, help="Override auto-selected tier (Saturday=all, Sun-Fri=daily)")
-    parser.add_argument("--max-usd", type=float, default=None, help="Override auto-selected USD cap ($0.25 Saturday / $0.08 Sun-Fri)")
+    parser.add_argument("--tier", choices=("daily", "google", "all"), default=None, help="Override default tier (all days=daily; pass all/google manually if needed)")
+    parser.add_argument("--max-usd", type=float, default=None, help="Override default USD cap ($0.08 daily)")
     parser.add_argument("--tasks", type=int, default=20, help="Tasks per model (default: 20)")
     parser.add_argument("--salt", default=None, help="Optional RNG salt (default: day_<date_utc>)")
     parser.add_argument("--baseline", default=None, help="Optional baseline JSON path for stats_engine")
     parser.add_argument("--force", action="store_true", help="Allow overwriting an existing history/<YYYY-MM-DD>.json")
     parser.add_argument("--dry-run", action="store_true", help="Plan and run runner --dry-run with 0 network calls and 0 writes to latest.json/history/")
-    parser.add_argument("--push", action="store_true", help="Explicitly publish 5 whitelisted data files via GitHub REST API after verification (OFF by default)")
+    parser.add_argument("--push", action="store_true", help="Explicitly publish 6 whitelisted data files via GitHub REST API after verification (OFF by default)")
     parser.add_argument("--repo", default="unprompted-obs/unprompted", help="Target GitHub repo for --push")
     parser.add_argument("--branch", default="main", help="Target GitHub branch for --push")
     parser.add_argument("--log-file", default=None, help="Optional append-only compact JSONL run log (relative to repo root or absolute)")
@@ -461,6 +462,7 @@ def main() -> int:
         latest_path = SEISMO_DIR / "latest.json"
         latest_sig = SEISMO_DIR / "latest.json.sig"
         status_md = SEISMO_DIR / "STATUS.md"
+        status_svg = SEISMO_DIR / "status.svg"
 
         stats_cmd = [
             py_bin,
@@ -469,6 +471,7 @@ def main() -> int:
             "--out", str(latest_path),
             "--history-dir", str(HISTORY_DIR),
             "--status-md", str(status_md),
+            "--status-svg", str(status_svg),
             "--sign",
         ]
         if prev_snap:
@@ -484,7 +487,7 @@ def main() -> int:
         all_snaps = sorted(HISTORY_DIR.glob("*.json"))
         ch_py = stats_engine.verify_chain(all_snaps, PUBKEY_PATH, prefer_openssl=False)
         ch_ossl = stats_engine.verify_chain(all_snaps, PUBKEY_PATH, prefer_openssl=True)
-        leak_hits = check_files_for_leaks([latest_path, status_md, target_hist_json], env_map)
+        leak_hits = check_files_for_leaks([latest_path, status_md, status_svg, target_hist_json], env_map)
 
         verify_chain_ok = bool(ch_py.get("ok"))
         openssl_ok = bool(ch_ossl.get("ok"))
@@ -517,6 +520,7 @@ def main() -> int:
                         "tools/seismograph/latest.json",
                         "tools/seismograph/latest.json.sig",
                         "tools/seismograph/STATUS.md",
+                        "tools/seismograph/status.svg",
                         f"tools/seismograph/history/{args.date_utc}.json",
                         f"tools/seismograph/history/{args.date_utc}.json.sig",
                     ]

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import html
 import json
 import math
 import os
@@ -29,7 +30,6 @@ DEFAULT_ACTIVE_MODELS = (
     "anthropic/claude-haiku-5.5",
     "z-ai/glm-5.3-flash",
     "meta/muse-ember-1.1",
-    "google/gemini-helium",
 )
 
 
@@ -476,6 +476,44 @@ def _format_checkpoint(canonical_slug: Optional[str]) -> str:
     return canonical_slug
 
 
+def _collect_status_rows(
+    latest_data: Dict,
+    history_dir: Optional[Path] = None,
+    active_models: Optional[Sequence[str]] = None,
+) -> Tuple[List[Tuple[str, Dict, str]], List[Tuple[str, Dict, str]]]:
+    """Merge history snapshots + latest_data and partition into (active_rows, archived_rows)."""
+    date_utc = latest_data.get("date_utc") or "unknown"
+    merged_models: Dict[str, Tuple[Dict, str]] = {}
+    if history_dir and history_dir.is_dir():
+        for snap_path in sorted(history_dir.glob("*.json")):
+            try:
+                snap = json.loads(snap_path.read_text(encoding="utf-8"))
+                snap_date = snap.get("date_utc") or snap_path.stem
+                for mid, mdata in (snap.get("models") or {}).items():
+                    merged_models[mid] = (mdata, snap_date)
+            except Exception:
+                continue
+    for mid, mdata in (latest_data.get("models") or {}).items():
+        merged_models[mid] = (mdata, date_utc)
+
+    table_items: List[Tuple[str, Dict, str]] = []
+    archived_items: List[Tuple[str, Dict, str]] = []
+    if active_models is not None:
+        active_order = list(active_models)
+        active_set = set(active_order)
+        for mid in active_order:
+            if mid in merged_models:
+                mdata, m_date = merged_models[mid]
+                table_items.append((mid, mdata, m_date))
+        for mid, (mdata, m_date) in merged_models.items():
+            if mid not in active_set:
+                archived_items.append((mid, mdata, m_date))
+    else:
+        for mid, (mdata, m_date) in merged_models.items():
+            table_items.append((mid, mdata, m_date))
+    return table_items, archived_items
+
+
 def render_status_md(
     latest_data: Dict,
     sig_status: str = "UNSIGNED (Day 1 pre-v0.4)",
@@ -491,28 +529,11 @@ def render_status_md(
     prev_sha = latest_data.get("prev_run_sha256")
     prev_short = f"`{prev_sha[:12]}...`" if isinstance(prev_sha, str) and prev_sha else "`null` (genesis)"
 
-    # Merge historical snapshots first so partial --tier runs never wipe out other active models
-    merged_models: Dict[str, Tuple[Dict, str]] = {}
-    if history_dir and history_dir.is_dir():
-        for snap_path in sorted(history_dir.glob("*.json")):
-            try:
-                snap = json.loads(snap_path.read_text(encoding="utf-8"))
-                snap_date = snap.get("date_utc") or snap_path.stem
-                for mid, mdata in (snap.get("models") or {}).items():
-                    merged_models[mid] = (mdata, snap_date)
-            except Exception:
-                continue
-    for mid, mdata in (latest_data.get("models") or {}).items():
-        merged_models[mid] = (mdata, date_utc)
-
-    active_set = set(active_models) if active_models is not None else None
-    table_items: List[Tuple[str, Dict, str]] = []
-    archived_items: List[Tuple[str, Dict, str]] = []
-    for mid, (mdata, m_date) in merged_models.items():
-        if active_set is not None and mid not in active_set:
-            archived_items.append((mid, mdata, m_date))
-        else:
-            table_items.append((mid, mdata, m_date))
+    table_items, archived_items = _collect_status_rows(
+        latest_data,
+        history_dir=history_dir,
+        active_models=active_models,
+    )
 
     lines = [
         "# Seismograph LLM — Live Status",
@@ -565,6 +586,117 @@ def render_status_md(
     return "\n".join(lines)
 
 
+STATUS_PILL_STYLES = {
+    "STABLE": ("#064e3b", "#34d399", "#059669"),
+    "BASELINE_ONLY": ("#172554", "#93c5fd", "#2563eb"),
+    "CONFIRM_REQUIRED": ("#451a03", "#fbbf24", "#d97706"),
+    "DRIFT_CONFIRMED": ("#450a0a", "#f87171", "#dc2626"),
+    "INSTRUMENT_DEGRADED": ("#431407", "#fb923c", "#ea580c"),
+}
+
+
+def render_status_svg(
+    latest_data: Dict,
+    sig_status: str = "VERIFIED",
+    history_dir: Optional[Path] = None,
+    active_models: Optional[Sequence[str]] = None,
+) -> str:
+    """Render a compact zero-dependency dark-mode status.svg card for GitHub/social previews."""
+    active_list = DEFAULT_ACTIVE_MODELS if active_models is None else active_models
+    table_items, _ = _collect_status_rows(
+        latest_data,
+        history_dir=history_dir,
+        active_models=active_list,
+    )
+    rows = table_items[:6]
+
+    date_utc = str(latest_data.get("date_utc") or "unknown")
+    prev_sha = latest_data.get("prev_run_sha256")
+    prev_short = f"{prev_sha[:12]}..." if isinstance(prev_sha, str) and prev_sha else "genesis"
+    total_cost = float(latest_data.get("total_cost_usd") or 0.0)
+    is_verified = sig_status.upper().startswith("VERIFIED")
+    badge_text = "Ed25519 VERIFIED" if is_verified else "Ed25519 UNVERIFIED"
+    badge_bg = "#064e3b" if is_verified else "#451a03"
+    badge_fg = "#34d399" if is_verified else "#fbbf24"
+    badge_bd = "#10b981" if is_verified else "#f59e0b"
+
+    width = 780
+    row_h = 32
+    header_h = 74
+    col_hdr_h = 26
+    footer_h = 37
+    height = header_h + col_hdr_h + max(1, len(rows)) * row_h + footer_h  # 265px for 4 rows
+
+    e = lambda s: html.escape(str(s), quote=True)
+    sans = "ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+    mono = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
+
+    parts: List[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="Seismograph LLM Live Status">',
+        "  <defs>",
+        '    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">',
+        '      <stop offset="0%" stop-color="#0b1120"/>',
+        '      <stop offset="100%" stop-color="#111827"/>',
+        "    </linearGradient>",
+        "  </defs>",
+        f'  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12" fill="url(#bg)" stroke="#1f2937" stroke-width="1"/>',
+        # Header
+        f'  <text x="24" y="32" fill="#f8fafc" font-family="{sans}" font-size="16" font-weight="700" letter-spacing="0.6">SEISMOGRAPH LLM · LIVE STATUS</text>',
+        f'  <text x="24" y="53" fill="#94a3b8" font-family="{sans}" font-size="12">4 pinned labs · ~$1.20/mo · zero LLM-as-a-judge</text>',
+        # Date + Verified badge
+        f'  <text x="614" y="31" text-anchor="end" fill="#cbd5e1" font-family="{mono}" font-size="12">{e(date_utc)} UTC</text>',
+        f'  <rect x="626" y="15" width="130" height="24" rx="12" fill="{badge_bg}" stroke="{badge_bd}" stroke-width="1"/>',
+        f'  <text x="691" y="31" text-anchor="middle" fill="{badge_fg}" font-family="{mono}" font-size="11" font-weight="600">{e(badge_text)}</text>',
+        f'  <line x1="20" y1="{header_h - 6}" x2="{width - 20}" y2="{header_h - 6}" stroke="#1f2937" stroke-width="1"/>',
+        # Column headers
+        f'  <g font-family="{sans}" font-size="11" font-weight="600" fill="#64748b">',
+        f'    <text x="24" y="{header_h + 15}">MODEL</text>',
+        f'    <text x="268" y="{header_h + 15}">PROVIDER</text>',
+        f'    <text x="366" y="{header_h + 15}">CHECKPOINT</text>',
+        f'    <text x="480" y="{header_h + 15}">TRAPS CAUGHT</text>',
+        f'    <text x="582" y="{header_h + 15}">UNOBS</text>',
+        f'    <text x="646" y="{header_h + 15}">STATUS</text>',
+        "  </g>",
+    ]
+
+    y0 = header_h + col_hdr_h
+    for idx, (model_id, m, _m_date) in enumerate(rows):
+        ry = y0 + idx * row_h
+        if idx % 2 == 0:
+            parts.append(f'  <rect x="16" y="{ry}" width="{width - 32}" height="{row_h}" rx="6" fill="#1e293b" fill-opacity="0.42"/>')
+        prov = m.get("expected_provider") or "N/A"
+        ckpt = _format_checkpoint(m.get("canonical_slug"))
+        trap_r = m.get("trap_catch_rate")
+        trap_str = f"{trap_r * 100:.1f}%" if trap_r is not None else "N/A"
+        unobs = int(m.get("unobserved_count") or 0)
+        api_e = m.get("api_error_count")
+        fmt_d = m.get("format_drift_count")
+        unobs_str = f"{unobs} ({api_e}/{fmt_d})" if (api_e is not None and fmt_d is not None) else str(unobs)
+        status = str(m.get("status") or "UNKNOWN")
+        p_bg, p_fg, p_bd = STATUS_PILL_STYLES.get(status, ("#1f2937", "#e5e7eb", "#4b5563"))
+        ty = ry + 20
+
+        parts.extend([
+            f'  <text x="24" y="{ty}" fill="#e2e8f0" font-family="{mono}" font-size="12" font-weight="600">{e(model_id)}</text>',
+            f'  <text x="268" y="{ty}" fill="#cbd5e1" font-family="{sans}" font-size="12">{e(prov)}</text>',
+            f'  <text x="366" y="{ty}" fill="#94a3b8" font-family="{mono}" font-size="11.5">{e(ckpt)}</text>',
+            f'  <text x="480" y="{ty}" fill="#f8fafc" font-family="{mono}" font-size="12" font-weight="600">{e(trap_str)}</text>',
+            f'  <text x="582" y="{ty}" fill="#94a3b8" font-family="{mono}" font-size="11.5">{e(unobs_str)}</text>',
+            f'  <rect x="644" y="{ry + 6}" width="114" height="20" rx="10" fill="{p_bg}" stroke="{p_bd}" stroke-width="0.9"/>',
+            f'  <text x="701" y="{ry + 20}" text-anchor="middle" fill="{p_fg}" font-family="{mono}" font-size="9.5" font-weight="700">{e(status)}</text>',
+        ])
+
+    fy = y0 + max(1, len(rows)) * row_h
+    parts.extend([
+        f'  <line x1="20" y1="{fy + 6}" x2="{width - 20}" y2="{fy + 6}" stroke="#1f2937" stroke-width="1"/>',
+        f'  <text x="24" y="{fy + 25}" fill="#64748b" font-family="{mono}" font-size="11">prev_run_sha256: {e(prev_short)} · run cost: ${total_cost:.6f}</text>',
+        f'  <text x="{width - 24}" y="{fy + 25}" text-anchor="end" fill="#64748b" font-family="{sans}" font-size="11">Verify locally with openssl</text>',
+        "</svg>",
+        "",
+    ])
+    return "\n".join(parts)
+
+
 def _load_counts_map(path: str) -> Dict[str, Dict[str, int]]:
     """Load per-model {n, k} from a plain map, latest.json, or summary.json."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -596,8 +728,9 @@ def main() -> int:
     parser.add_argument("--prev-latest", default=None, help="Optional previous latest.json for prev_run_sha256 anchor")
     parser.add_argument("--sign", action="store_true", help="Write detached Ed25519 signature (<out>.sig) using .env key")
     parser.add_argument("--status-md", default=None, help="Optional output path for rendered STATUS.md")
+    parser.add_argument("--status-svg", default=None, help="Optional output path for rendered status.svg")
     parser.add_argument("--history-dir", default=str(Path(__file__).resolve().parent / "history"), help="Directory of compact YYYY-MM-DD.json snapshots")
-    parser.add_argument("--active-models", default=None, help="Comma-separated active model IDs for STATUS.md (default: 6 active labs; use 'all' to disable archiving)")
+    parser.add_argument("--active-models", default=None, help="Comma-separated active model IDs for STATUS.md/status.svg (default: 4 active labs; use 'all' to disable archiving)")
     parser.add_argument("--verify-chain", nargs="+", default=None, help="Verify ordered list of snapshot JSON files")
     parser.add_argument("--pubkey", default=str(Path(__file__).resolve().parent / "public_key.pem"), help="Path to Ed25519 public_key.pem")
     parser.add_argument("--generated-at-utc", default=None, help="Optional fixed UTC ISO timestamp")
@@ -636,17 +769,23 @@ def main() -> int:
         ok, backend = verify_ed25519_signature(out_path, sig_path, Path(args.pubkey))
         sig_status = f"VERIFIED ({backend})" if ok else f"FAILED ({backend})"
 
-    if args.status_md:
+    if args.status_md or args.status_svg:
         if args.active_models is None:
             active_list: Optional[Sequence[str]] = DEFAULT_ACTIVE_MODELS
         elif args.active_models.strip().lower() == "all":
             active_list = None
         else:
             active_list = [x.strip() for x in args.active_models.split(",") if x.strip()]
-        Path(args.status_md).write_text(
-            render_status_md(latest, sig_status=sig_status, history_dir=hist_p, active_models=active_list),
-            encoding="utf-8",
-        )
+        if args.status_md:
+            Path(args.status_md).write_text(
+                render_status_md(latest, sig_status=sig_status, history_dir=hist_p, active_models=active_list),
+                encoding="utf-8",
+            )
+        if args.status_svg:
+            Path(args.status_svg).write_text(
+                render_status_svg(latest, sig_status=sig_status, history_dir=hist_p, active_models=active_list),
+                encoding="utf-8",
+            )
 
     print(f"EXPORTED: {out_path.name} ({len(latest['models'])} models, sig={sig_status})")
     return 0
