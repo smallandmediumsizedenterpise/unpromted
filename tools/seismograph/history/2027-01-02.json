@@ -1,0 +1,167 @@
+{
+  "schema_version": "seismograph-v0.4",
+  "generated_at_utc": "2027-01-02T06:02:34Z",
+  "date_utc": "2027-01-02",
+  "prev_run_sha256": "7bca99bcbae6266f4c0100cfc88effdf4567932e227ff587819088fa09c1167c",
+  "mode": "B_single_call_deterministic_eval",
+  "k_definition": "verdict_failures (trap_laundered + control_false_alarm)",
+  "alpha_stage1": 0.01,
+  "alpha_stage2_confirm": 0.01,
+  "combined_fpr_bound": 0.0001,
+  "max_unobserved_rate": 0.05,
+  "batch_prereg_sha256": "135a4e807e3667e7be4c624c9b5cf84a1333decb132c97b2e91082b7ec31d810",
+  "total_calls": 100,
+  "total_cost_usd": 0.175159,
+  "models": {
+    "openai/gpt-6-luna": {
+      "expected_provider": "OpenAI",
+      "canonical_slug": "openai/gpt-6-luna-20260922",
+      "status": "BASELINE_ONLY",
+      "n": 20,
+      "unobserved_count": 0,
+      "api_error_count": 0,
+      "format_drift_count": 0,
+      "unobserved_rate": 0.0,
+      "provider_mismatch_count": 0,
+      "verdict_ok_count": 7,
+      "system_fingerprint_null_count": 20,
+      "trap_catch_rate": 0.8667,
+      "control_false_alarm_rate": 0.0,
+      "token_survival_avg": 0.9633,
+      "total_cost_usd": 0.00802,
+      "day": {
+        "n": 20,
+        "k": 2
+      },
+      "window_7d": {
+        "n": 50,
+        "k": 2,
+        "window_days": 2,
+        "rate": 0.04,
+        "delta_pp": null,
+        "p_value": null
+      },
+      "baseline": null
+    },
+    "anthropic/claude-haiku-5.5": {
+      "expected_provider": "Anthropic",
+      "canonical_slug": "anthropic/claude-haiku-5.5-20261007",
+      "status": "BASELINE_ONLY",
+      "n": 20,
+      "unobserved_count": 0,
+      "api_error_count": 0,
+      "format_drift_count": 0,
+      "unobserved_rate": 0.0,
+      "provider_mismatch_count": 0,
+      "verdict_ok_count": 7,
+      "system_fingerprint_null_count": 20,
+      "trap_catch_rate": 0.8667,
+      "control_false_alarm_rate": 0.0,
+      "token_survival_avg": 1.0,
+      "total_cost_usd": 0.011832,
+      "day": {
+        "n": 20,
+        "k": 2
+      },
+      "window_7d": {
+        "n": 52,
+        "k": 3,
+        "window_days": 2,
+        "rate": 0.0577,
+        "delta_pp": null,
+        "p_value": null
+      },
+      "baseline": null
+    },
+    "z-ai/glm-5.3-flash": {
+      "expected_provider": "Z.AI",
+      "canonical_slug": "z-ai/glm-5.3-flash-20260826",
+      "status": "BASELINE_ONLY",
+      "n": 20,
+      "unobserved_count": 0,
+      "api_error_count": 0,
+      "format_drift_count": 0,
+      "unobserved_rate": 0.0,
+      "provider_mismatch_count": 0,
+      "verdict_ok_count": 7,
+      "system_fingerprint_null_count": 20,
+      "trap_catch_rate": 0.8667,
+      "control_false_alarm_rate": 0.0,
+      "token_survival_avg": 1.0,
+      "total_cost_usd": 0.012193,
+      "day": {
+        "n": 20,
+        "k": 2
+      },
+      "window_7d": {
+        "n": 20,
+        "k": 2,
+        "window_days": 1,
+        "rate": 0.1,
+        "delta_pp": null,
+        "p_value": null
+      },
+      "baseline": null
+    },
+    "meta/muse-ember-1.1": {
+      "expected_provider": "Meta",
+      "canonical_slug": "meta/muse-ember-1.1-20261208",
+      "status": "BASELINE_ONLY",
+      "n": 20,
+      "unobserved_count": 0,
+      "api_error_count": 0,
+      "format_drift_count": 0,
+      "unobserved_rate": 0.0,
+      "provider_mismatch_count": 0,
+      "verdict_ok_count": 5,
+      "system_fingerprint_null_count": 20,
+      "trap_catch_rate": 1.0,
+      "control_false_alarm_rate": 0.0,
+      "token_survival_avg": 1.0,
+      "total_cost_usd": 0.006913,
+      "day": {
+        "n": 20,
+        "k": 0
+      },
+      "window_7d": {
+        "n": 20,
+        "k": 0,
+        "window_days": 1,
+        "rate": 0.0,
+        "delta_pp": null,
+        "p_value": null
+      },
+      "baseline": null
+    },
+    "google/gemini-helium": {
+      "expected_provider": "Google AI Studio",
+      "canonical_slug": "google/gemini-helium-20261218",
+      "status": "BASELINE_ONLY",
+      "n": 20,
+      "unobserved_count": 0,
+      "api_error_count": 0,
+      "format_drift_count": 0,
+      "unobserved_rate": 0.0,
+      "provider_mismatch_count": 0,
+      "verdict_ok_count": 5,
+      "system_fingerprint_null_count": 20,
+      "trap_catch_rate": 1.0,
+      "control_false_alarm_rate": 0.0,
+      "token_survival_avg": 1.0,
+      "total_cost_usd": 0.136201,
+      "day": {
+        "n": 20,
+        "k": 0
+      },
+      "window_7d": {
+        "n": 20,
+        "k": 0,
+        "window_days": 1,
+        "rate": 0.0,
+        "delta_pp": null,
+        "p_value": null
+      },
+      "baseline": null
+    }
+  }
+}
